@@ -72,7 +72,7 @@ BATFISH_PORT=9997
 
 ### 3. Iniciar el servicio Batfish en Docker
 ```bash
-docker compose up -d
+docker compose up
 ```
 
 ---

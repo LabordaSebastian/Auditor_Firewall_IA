@@ -45,7 +45,7 @@ def check_env():
     except Exception as e:
         console.print(f"❌ [bold red]Batfish:[/bold red] No disponible ({e})")
         console.print("   [bold yellow]Batfish es un requisito obligatorio del sistema.[/bold yellow]")
-        console.print("   [dim]Inicia el servicio ejecutando:[/dim] [cyan]docker compose up -d[/cyan]")
+        console.print("   [dim]Inicia el servicio ejecutando:[/dim] [cyan]docker compose up[/cyan]")
 
 
 @app.command()
@@ -230,7 +230,7 @@ def audit(
                     f"Detalle: [dim]{e}[/dim]\n\n"
                     f"Para garantizar un análisis matemático formal con rigor de grado telecomunicaciones (sin alucinaciones),\n"
                     f"el servicio de Batfish es un componente obligatorio del sistema.\n\n"
-                    f"👉 [bold green]Inicia el contenedor ejecutando:[/bold green] [cyan]docker compose up -d[/cyan]",
+                    f"👉 [bold green]Inicia el contenedor ejecutando:[/bold green] [cyan]docker compose up[/cyan]",
                     title="⚠️ Falla de Verificación Formal",
                     border_style="red",
                 )

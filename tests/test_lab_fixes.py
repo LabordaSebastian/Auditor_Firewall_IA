@@ -104,3 +104,100 @@ ip access-list extended ACL_WAN_IN
             cmds = h.plan_a_recomendado.comandos_cli_implementacion
             assert cmds[0] == "configure terminal"
             assert cmds[1] == "ip access-list extended ACL_WAN_IN"
+
+
+def test_deterministic_detects_wan_rdp_without_remark_or_sequences():
+    """En Packet Tracer 'show running-config' omite secuencias y remark: debe detectar los 7 hallazgos incluyendo RDP/3389."""
+    from pathlib import Path
+    from src.deterministic_advisor import DeterministicFirewallAdvisor
+    from src.models import HallazgoMatematico
+    from src.topology_extractor import CiscoTopologyExtractor
+
+    pt_raw = Path("validacion_laboratorio_packet_tracer/configs/r-borde-corp_vulnerable.cfg").read_text(encoding="utf-8")
+    # Simular export de Packet Tracer 2911: sin remark de Ticket-9981 ni números de secuencia en las ACLs
+    lines = []
+    for ln in pt_raw.splitlines():
+        if "remark Acceso temporal" in ln:
+            continue
+        import re as _re
+        ln = _re.sub(r"^(\s+)\d+\s+((?:permit|deny)\s+)", r"\1\2", ln)
+        lines.append(ln)
+    pt_cfg = "\n".join(lines) + "\n"
+
+    san, _ = ConfigSanitizer().sanitize(pt_cfg, source_filename="pt.cfg")
+    topo = CiscoTopologyExtractor(san).extract_topology()
+    math = [
+        HallazgoMatematico(
+            tipo="CRITICAL_SHADOWING", filtro_nombre="ACL_WAN_IN",
+            linea_afectada="deny tcp any host 172.16.10.50 eq 443", indice_linea=1,
+            linea_bloqueadora="permit tcp any 172.16.10.0 0.0.0.255 eq 443", indice_bloqueadora=0,
+            descripcion="Shadowing",
+        ),
+        HallazgoMatematico(
+            tipo="REDUNDANT", filtro_nombre="ACL_WAN_IN",
+            linea_afectada="permit tcp any host 172.16.10.10 eq 80", indice_linea=5,
+            linea_bloqueadora="permit tcp any host 172.16.10.10 eq 80", indice_bloqueadora=4,
+            descripcion="Redundante",
+        ),
+    ]
+    rep = DeterministicFirewallAdvisor().analyze(san, topo, math)
+    assert rep.resumen.total_hallazgos == 7
+    rdp = [h for h in rep.hallazgos if "3389" in h.linea_o_regla_afectada or "RDP" in h.categoria_problema]
+    assert len(rdp) == 1
+    cmds = rdp[0].plan_a_recomendado.comandos_cli_implementacion
+    assert cmds[:2] == ["configure terminal", "ip access-list extended ACL_WAN_IN"]
+    assert any(c.startswith("no permit tcp ") and "eq 3389" in c for c in cmds)
+    assert cmds[-1] == "end"
+
+
+def test_deterministic_merges_temp_remark_and_rdp_without_duplicating():
+    """Con remark temporal + eq 3389 en r-borde-corp_vulnerable.cfg debe emitir 1 único hallazgo fusionado."""
+    from pathlib import Path
+    from src.deterministic_advisor import DeterministicFirewallAdvisor
+    from src.models import HallazgoMatematico
+    from src.topology_extractor import CiscoTopologyExtractor
+
+    raw = Path("validacion_laboratorio_packet_tracer/configs/r-borde-corp_vulnerable.cfg").read_text(encoding="utf-8")
+    san, _ = ConfigSanitizer().sanitize(raw, source_filename="vuln.cfg")
+    topo = CiscoTopologyExtractor(san).extract_topology()
+    math = [
+        HallazgoMatematico(
+            tipo="CRITICAL_SHADOWING", filtro_nombre="ACL_WAN_IN",
+            linea_afectada="20 deny tcp any host 172.16.10.50 eq 443", indice_linea=1,
+            linea_bloqueadora="10 permit tcp any 172.16.10.0 0.0.0.255 eq 443", indice_bloqueadora=0,
+            descripcion="Shadowing",
+        ),
+        HallazgoMatematico(
+            tipo="REDUNDANT", filtro_nombre="ACL_WAN_IN",
+            linea_afectada="70 permit tcp any host 172.16.10.10 eq 80", indice_linea=6,
+            linea_bloqueadora="60 permit tcp any host 172.16.10.10 eq 80", indice_bloqueadora=5,
+            descripcion="Redundante",
+        ),
+    ]
+    rep = DeterministicFirewallAdvisor().analyze(san, topo, math)
+    assert rep.resumen.total_hallazgos == 7
+    rdp = [h for h in rep.hallazgos if "3389" in h.linea_o_regla_afectada]
+    assert len(rdp) == 1
+    assert "Temporal" in rdp[0].categoria_problema and "RDP" in rdp[0].categoria_problema
+
+
+def test_deterministic_detects_asa_wan_ssh_and_ignores_established_and_remediated():
+    """En ASA detecta SSH/22 en outside con sintaxis ASA; 'established' nunca se reporta y remediado da 0 hallazgos."""
+    from pathlib import Path
+    from src.deterministic_advisor import DeterministicFirewallAdvisor
+    from src.topology_extractor import CiscoTopologyExtractor
+
+    asa_raw = Path("snapshots/lab_cisco_vuln/configs/fw-borde-asa.cfg").read_text(encoding="utf-8")
+    san_asa, _ = ConfigSanitizer().sanitize(asa_raw, source_filename="asa.cfg")
+    topo_asa = CiscoTopologyExtractor(san_asa).extract_topology()
+    rep_asa = DeterministicFirewallAdvisor().analyze(san_asa, topo_asa, [])
+    ssh_findings = [h for h in rep_asa.hallazgos if "eq 22" in h.linea_o_regla_afectada]
+    assert len(ssh_findings) == 1
+    assert ssh_findings[0].acl_o_componente == "ACL_OUTSIDE_IN"
+    assert ssh_findings[0].plan_a_recomendado.comandos_cli_implementacion[1].startswith("no access-list ACL_OUTSIDE_IN")
+
+    rem_raw = Path("validacion_laboratorio_packet_tracer/configs/r-borde-corp_remediado.cfg").read_text(encoding="utf-8")
+    san_rem, _ = ConfigSanitizer().sanitize(rem_raw, source_filename="rem.cfg")
+    topo_rem = CiscoTopologyExtractor(san_rem).extract_topology()
+    rep_rem = DeterministicFirewallAdvisor().analyze(san_rem, topo_rem, [])
+    assert rep_rem.resumen.total_hallazgos == 0

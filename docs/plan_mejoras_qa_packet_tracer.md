@@ -24,7 +24,7 @@
 
 ### Fase 1 — Mensajes Docker (`docker compose up`) y Reglas Críticas WAN sin `remark` (Obs. 1 y 2)
 
-* **Estado:** `[ ]` Pendiente
+* **Estado:** `[x]` Implementada (pendiente verificación manual)
 
 #### Alcance técnico y archivos a modificar
 1. **Actualizar mensajes Docker sin `-d`:**
@@ -39,8 +39,8 @@
 
 #### Testeos incluidos — Fase 1
 * **Automatizados (`pytest`):**
-  * `[ ]` [`tests/test_web_api.py`](../tests/test_web_api.py): verificar que el HTTP 503 indique `docker compose up` (y no `-d`).
-  * `[ ]` [`tests/test_lab_fixes.py`](../tests/test_lab_fixes.py): agregar test con salida `show running-config` estilo Packet Tracer **sin secuencias y sin `remark`** comprobando que se detecten **7 hallazgos** (incluyendo `RDP / 3389` en `ACL_WAN_IN`) y que no se dupliquen cuando sí existe `remark`.
+  * `[x]` [`tests/test_web_api.py`](../tests/test_web_api.py): verificar que el HTTP 503 indique `docker compose up` (y no `-d`) y que los mensajes CLI usen `docker compose up`.
+  * `[x]` [`tests/test_lab_fixes.py`](../tests/test_lab_fixes.py): agregar test con salida `show running-config` estilo Packet Tracer **sin secuencias y sin `remark`** comprobando que se detecten **7 hallazgos** (incluyendo `RDP / 3389` en `ACL_WAN_IN`) y que no se dupliquen cuando sí existe `remark`.
   * Comando de ejecución:
     ```bash
     .venv/bin/pytest tests/test_web_api.py tests/test_lab_fixes.py tests/test_zone_advisor.py -v

@@ -77,7 +77,7 @@ def _batfish_guard(fn):
     try:
         return fn()
     except BatfishUnavailableError as exc:
-        raise HTTPException(503, f"Batfish no disponible: {exc}. Ejecuta 'docker compose up -d'.")
+        raise HTTPException(503, f"Batfish no disponible: {exc}. Ejecuta 'docker compose up'.")
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     except BatfishException as exc:  # consulta rechazada por Batfish: nunca un 500 opaco

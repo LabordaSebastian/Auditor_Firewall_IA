@@ -281,7 +281,7 @@ ip access-list extended ACL_WAN_IN
  10 permit tcp any 172.16.10.0 0.0.0.255 eq 443
  20 deny tcp any host 172.16.10.50 eq 443
  30 permit tcp any host 200.45.112.18 eq 23
- 40 remark Acceso temporal proveedor Ticket-9981 vencido
+ remark Acceso temporal proveedor Ticket-9981 vencido
  50 permit tcp host 190.210.45.88 host 172.16.10.50 eq 3389
  60 permit tcp any host 172.16.10.10 eq 80
  70 permit tcp any host 172.16.10.10 eq 80
@@ -303,6 +303,8 @@ line vty 0 4
 end
 write memory
 ```
+
+> 💡 **Nota sobre Packet Tracer 2911:** En IOS de Packet Tracer, los comentarios `remark` no admiten prefijo de secuencia (`40 remark ...`) y al exportar `show running-config` el router omite todos los números de secuencia y los `remark` internos; la aplicación detecta de todas formas las 7 vulnerabilidades (incluida la exposición RDP `TCP/3389`).
 
 > 💡 **Adelantá el reloj de Spanning-Tree:** En Packet Tracer, apretá 2 veces el botón **`Fast Forward Time` (`Alt + D`)** abajo a la izquierda para que todos los triangulitos naranjas de los switches pasen a verde al instante.
 

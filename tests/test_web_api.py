@@ -108,4 +108,31 @@ def test_audit_batfish_down_returns_503(client, monkeypatch):
         raise BatfishUnavailableError("down")
     monkeypatch.setattr(service, "run_audit", boom)
     r = client.post("/api/audit", files={"archivo": ("x.cfg", IOS_CONFIG.encode())})
-    assert r.status_code == 503 and "docker compose" in r.json()["detail"]
+    detail = r.json()["detail"]
+    assert r.status_code == 503
+    assert "docker compose up" in detail
+    assert "docker compose up -d" not in detail
+
+
+def test_cli_batfish_messages_use_docker_compose_up_without_d(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+    from src.cli import app as cli_app
+    from src.batfish_analyzer import BatfishAnalyzer
+
+    monkeypatch.setattr(
+        BatfishAnalyzer,
+        "connect",
+        lambda self: (_ for _ in ()).throw(BatfishUnavailableError("down")),
+    )
+    cfg = tmp_path / "r.cfg"
+    cfg.write_text(IOS_CONFIG, encoding="utf-8")
+
+    runner = CliRunner()
+    res_env = runner.invoke(cli_app, ["check-env"])
+    assert "docker compose up" in res_env.output
+    assert "docker compose up -d" not in res_env.output
+
+    res_audit = runner.invoke(cli_app, ["audit", str(cfg)])
+    assert res_audit.exit_code == 1
+    assert "docker compose up" in res_audit.output
+    assert "docker compose up -d" not in res_audit.output

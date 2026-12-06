@@ -438,3 +438,12 @@ cisco-ai-firewall-auditor/
   5. **Laboratorio:** `ACL_WAN_IN` incorpora `75 permit tcp any any established` para permitir las respuestas de la navegación saliente.
 * **Impacto:** Mayor fidelidad entre simulador y red real (detecta ACLs sin estado), consistencia de IPs para el operador y flujo What-If completo con Plan C.
 
+### ADR-010 (2026-12-02): Detección Independiente de Puertos Críticos WAN en Motor Determinístico y Consistencia Docker (`RF-16 · RF-15`)
+* **Estado:** Aprobado e Implementado.
+* **Contexto:** Al pegar salidas de `show running-config` desde Cisco Packet Tracer 2911, el router omite números de secuencia y descarta comentarios `remark` con prefijo numérico. En el motor determinístico, la detección de RDP (`TCP/3389`) y otros servicios sensibles en WAN dependía de un `remark` previo, provocando que se omitiera el hallazgo cuando dicho comentario no estaba presente. Adicionalmente, los mensajes de indisponibilidad de Batfish recomendaban `docker compose up -d` en lugar de `docker compose up`.
+* **Decisión Técnica:**
+  1. Incorporar en `DeterministicFirewallAdvisor` ([src/deterministic_advisor.py](file:///home/ing-laborda/Auditor_Firewall_IA/src/deterministic_advisor.py)) un catálogo de puertos críticos expuestos en ACLs WAN (`Telnet/23`, `RDP/3389`, `SSH/22`, `SMB/445`, `BD 3306/1433/5432`, `FTP/21`) evaluado independientemente en IOS (con o sin secuencias) y ASA, fusionando el `remark` temporal cuando existe para evitar duplicados e ignorando reglas de retorno `established` y reglas zombi ya catalogadas.
+  2. Reforzar el prompt de [src/gemini_advisor.py](file:///home/ing-laborda/Auditor_Firewall_IA/src/gemini_advisor.py) para exigir la detección explícita de dichos puertos sin depender de `remark`.
+  3. Actualizar todos los mensajes de error y documentación (`src/cli.py`, `src/web/routes.py`, `README.md`) a `docker compose up`.
+* **Impacto:** Garantiza los 7 hallazgos esperados incluso sobre `running-config` limpios exportados desde Packet Tracer y alinea los mensajes de arranque de Batfish.
+

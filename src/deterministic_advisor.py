@@ -290,106 +290,309 @@ class DeterministicFirewallAdvisor:
                 ),
             ))
 
-        # 2.5. Exposición de Telnet (TCP/23) o reglas temporales vencidas en ACL WAN (incluso sin hitcnt en running-config)
-        wan_acl = next((a for a in topology.acls_activas if "WAN" in a.upper() or "OUTSIDE" in a.upper()), topology.acls_activas[0] if topology.acls_activas else "ACL_WAN_IN")
+        # 2.5. Exposición de puertos críticos y reglas temporales vencidas en ACLs WAN (IOS y ASA, con o sin secuencias/remark)
+        wan_acls = {
+            topology.interfaces[z["interfaz"]].acl_in
+            for z in zones
+            if z["zona"] == "WAN" and z["interfaz"] in topology.interfaces and topology.interfaces[z["interfaz"]].acl_in
+        }
+        if not wan_acls:
+            wan_acls = {a for a in topology.acls_activas if "WAN" in a.upper() or "OUTSIDE" in a.upper()}
+        if not wan_acls and topology.acls_activas:
+            wan_acls = {topology.acls_activas[0]}
+
+        # Catálogo de puertos críticos en entrada WAN: (regex, etiqueta_puerto, servicio, severidad, categoria, controles, impacto_base)
+        wan_critical_ports = (
+            (
+                r"(?:23|telnet)",
+                "eq 23 (Telnet)",
+                "Telnet",
+                SeveridadEnum.CRITICA,
+                "Exposición Perimetral de Gestión en Texto Plano (Telnet TCP/23)",
+                [
+                    "CIS-IOS-1.2.1 - Prohibición de Telnet en Perímetro: Exige bloquear TCP/23 en interfaces WAN.",
+                    "NIST CSF PR.AC-3 - Protección de Acceso Remoto: Exige protocolos cifrados y origen restringido.",
+                ],
+                NivelImpactoEnum.BAJO,
+            ),
+            (
+                r"(?:3389|rdp)",
+                "eq 3389 (RDP)",
+                "RDP",
+                SeveridadEnum.ALTA,
+                "Exposición Perimetral de Escritorio Remoto (RDP TCP/3389)",
+                [
+                    "CIS-IOS-3.1.2 - Restricción de Acceso Administrativo Externo: Exige no exponer RDP directamente a Internet.",
+                    "NIST CSF PR.AC-3 - Protección de Acceso Remoto: Exige acceso remoto mediante VPN y autenticación robusta.",
+                ],
+                NivelImpactoEnum.MEDIO,
+            ),
+            (
+                r"(?:22|ssh)",
+                "eq 22 (SSH)",
+                "SSH",
+                SeveridadEnum.ALTA,
+                "Exposición Perimetral de Gestión Remota (SSH TCP/22)",
+                [
+                    "CIS-IOS-1.2.1 - Restricción de Administración en Perímetro: Exige limitar SSH a redes de gestión autorizadas.",
+                    "NIST CSF PR.AC-3 - Protección de Acceso Remoto: Exige control estricto de orígenes en puertos de administración.",
+                ],
+                NivelImpactoEnum.MEDIO,
+            ),
+            (
+                r"(?:445|smb|microsoft-ds)",
+                "eq 445 (SMB)",
+                "SMB",
+                SeveridadEnum.CRITICA,
+                "Exposición Perimetral de Protocolo SMB (TCP/445)",
+                [
+                    "NIST CSF PR.AC-5 - Segmentación Perimetral: Exige bloquear tráfico de archivos SMB en interfaces externas.",
+                    "DISA STIG NET-0405 - Filtrado de Puertos Críticos: Exige denegar servicios internos en el borde WAN.",
+                ],
+                NivelImpactoEnum.BAJO,
+            ),
+            (
+                r"(?:3306|mysql|1433|mssql|5432|postgresql)",
+                "eq BD (3306/1433/5432)",
+                "Base de Datos",
+                SeveridadEnum.CRITICA,
+                "Exposición Perimetral de Base de Datos",
+                [
+                    "NIST CSF PR.AC-5 - Aislamiento de Datos Críticos: Prohíbe exponer puertos de bases de datos hacia la WAN.",
+                    "CIS-IOS-3.1.4 - Política de Mínimo Privilegio: Exige restringir motores de datos a segmentos internos.",
+                ],
+                NivelImpactoEnum.BAJO,
+            ),
+            (
+                r"(?:21|ftp)",
+                "eq 21 (FTP)",
+                "FTP",
+                SeveridadEnum.ALTA,
+                "Exposición Perimetral en Texto Plano (FTP TCP/21)",
+                [
+                    "CIS-IOS-1.2.1 - Prohibición de Protocolos en Claro: Exige evitar FTP sin cifrado en el perímetro WAN.",
+                    "NIST CSF PR.DS-2 - Protección de Datos en Tránsito: Exige protocolos cifrados (SFTP/FTPS) para transferencia.",
+                ],
+                NivelImpactoEnum.BAJO,
+            ),
+        )
+
         zombie_lines = {z.texto_crudo.strip() for z in topology.reglas_zombi}
+        current_acl: Optional[str] = None
         pending_temp_remark: Optional[Tuple[Optional[str], str]] = None
+
         for raw_l in sanitized_config.splitlines():
             s_l = raw_l.strip()
-            m_rem = re.match(r"^(?:(\d+)\s+)?remark\s+(.*)", s_l, re.IGNORECASE)
-            if m_rem and any(w in m_rem.group(2).lower() for w in ("temporal", "ticket", "vencid", "olvid", "expir")):
-                pending_temp_remark = (m_rem.group(1), m_rem.group(2).strip())
+            if not s_l or s_l.startswith("!"):
                 continue
-            m_telnet = re.match(r"^(?:(\d+)\s+)?permit\s+tcp\s+any\s+.*\beq\s+(?:23|telnet)\b", s_l, re.IGNORECASE)
-            if m_telnet:
-                t_seq = m_telnet.group(1)
-                impl_t = (["configure terminal", f"ip access-list extended {wan_acl}", f"no {t_seq or s_l}", "end"]
-                          if not is_asa else ["configure terminal", f"no {s_l}", "end"])
-                roll_t = (["configure terminal", f"ip access-list extended {wan_acl}", s_l, "end"]
-                          if not is_asa else ["configure terminal", s_l, "end"])
-                findings.append(HallazgoFirewall(
-                    id_hallazgo=next_id(),
-                    acl_o_componente=wan_acl,
-                    linea_o_regla_afectada=s_l,
-                    severidad=SeveridadEnum.CRITICA,
-                    categoria_problema="Exposición Perimetral de Gestión en Texto Plano (Telnet TCP/23)",
-                    confirmado_por_batfish=True,
-                    desglose_visual=[DesgloseReglaVisual(
-                        rol="Regla Expuesta en WAN", secuencia=t_seq or "WAN", accion="PERMIT",
-                        protocolo="tcp", origen="any", destino="router/perímetro", puerto="eq 23 (Telnet)",
-                        estado_flujo="Expone credenciales en texto claro hacia Internet",
-                    )],
-                    punto_critico_error=f"La regla '{s_l}' en {wan_acl} permite Telnet (TCP/23) desde cualquier IP de Internet.",
-                    controles_normativos=[
-                        "CIS-IOS-1.2.1 - Prohibición de Telnet en Perímetro: Exige bloquear TCP/23 en interfaces WAN.",
-                        "NIST CSF PR.AC-3 - Protección de Acceso Remoto: Exige protocolos cifrados y origen restringido.",
-                    ],
-                    diagnostico_tecnico=f"Telnet viaja sin cifrado; permitir '{s_l}' en {wan_acl} habilita fuerza bruta e interceptación en WAN.",
-                    como_mejora_la_red="Cierra el puerto TCP/23 en la interfaz externa eliminando acceso en texto plano desde Internet.",
-                    nivel_impacto_operativo=NivelImpactoEnum.BAJO,
-                    analisis_blast_radius="Ningún servicio público legítimo utiliza Telnet desde Internet.",
-                    plan_a_recomendado=OpcionDecision(
-                        nombre_plan="Plan A (Eliminación Inmediata de Telnet en WAN)",
-                        descripcion_accion="Remover la regla que permite TCP/23 en la ACL perimetral.",
-                        efecto_en_red="Bloquea todo intento de sesión Telnet entrante desde la WAN.",
-                        comandos_cli_implementacion=impl_t,
-                        comandos_cli_rollback=roll_t,
-                    ),
-                    plan_b_conservador=OpcionDecision(
-                        nombre_plan="Plan B (Bloqueo Explícito con Log en SIEM)",
-                        descripcion_accion="Reemplazar el permiso de Telnet por un bloqueo explícito con registro de intentos.",
-                        efecto_en_red="Bloquea Telnet en WAN y registra las IPs atacantes en Syslog.",
-                        comandos_cli_implementacion=impl_t,
-                        comandos_cli_rollback=roll_t,
-                    ),
-                ))
+
+            m_ios_acl = re.match(r"^ip\s+access-list\s+(?:extended|standard)\s+(\S+)", s_l, re.IGNORECASE)
+            if m_ios_acl:
+                current_acl = m_ios_acl.group(1)
                 pending_temp_remark = None
                 continue
-            if pending_temp_remark and re.match(r"^(?:\d+\s+)?permit\s+", s_l, re.IGNORECASE):
-                if s_l not in zombie_lines:
+
+            if not raw_l.startswith((" ", "\t")) and not s_l.lower().startswith("access-list"):
+                if re.match(r"^(?:interface|line|router|snmp-server|end)\b", s_l, re.IGNORECASE):
+                    current_acl = None
+                    pending_temp_remark = None
+                    continue
+
+            m_asa_rem = re.match(r"^access-list\s+(\S+)\s+(?:line\s+\d+\s+)?remark\s+(.*)", s_l, re.IGNORECASE)
+            if m_asa_rem:
+                current_acl = m_asa_rem.group(1)
+                if any(w in m_asa_rem.group(2).lower() for w in ("temporal", "ticket", "vencid", "olvid", "expir")):
+                    pending_temp_remark = (None, m_asa_rem.group(2).strip())
+                continue
+
+            m_rem = re.match(r"^(?:(\d+)\s+)?remark\s+(.*)", s_l, re.IGNORECASE)
+            if m_rem:
+                if any(w in m_rem.group(2).lower() for w in ("temporal", "ticket", "vencid", "olvid", "expir")):
+                    pending_temp_remark = (m_rem.group(1), m_rem.group(2).strip())
+                continue
+
+            m_asa_ace = re.match(
+                r"^access-list\s+(\S+)\s+(?:line\s+(\d+)\s+)?(?:extended\s+)?(permit|deny)\s+(.*)",
+                s_l,
+                re.IGNORECASE,
+            )
+            m_ios_ace = re.match(r"^(?:(\d+)\s+)?(permit|deny)\s+(.*)", s_l, re.IGNORECASE)
+            if not m_asa_ace and not m_ios_ace:
+                continue
+
+            if m_asa_ace:
+                line_acl = m_asa_ace.group(1)
+                seq_num = m_asa_ace.group(2)
+                ace_action = m_asa_ace.group(3).lower()
+                ace_body = m_asa_ace.group(4)
+            else:
+                line_acl = current_acl
+                seq_num = m_ios_ace.group(1)
+                ace_action = m_ios_ace.group(2).lower()
+                ace_body = m_ios_ace.group(3)
+
+            if not line_acl or line_acl not in wan_acls:
+                pending_temp_remark = None
+                continue
+            if ace_action != "permit" or re.search(r"\bestablished\b", ace_body, re.IGNORECASE):
+                pending_temp_remark = None
+                continue
+            if s_l in zombie_lines:
+                pending_temp_remark = None
+                continue
+
+            matched_port = None
+            if re.match(r"^tcp\b", ace_body, re.IGNORECASE):
+                for port_pat, port_lbl, svc_name, sev_p, cat_p, ctrls_p, imp_p in wan_critical_ports:
+                    if re.search(rf"\beq\s+{port_pat}\b", ace_body, re.IGNORECASE):
+                        matched_port = (port_lbl, svc_name, sev_p, cat_p, ctrls_p, imp_p)
+                        break
+
+            if matched_port:
+                port_lbl, svc_name, sev_p, cat_p, ctrls_p, imp_p = matched_port
+                is_any_src = bool(re.match(r"^tcp\s+any\b", ace_body, re.IGNORECASE))
+                if pending_temp_remark:
                     r_seq, r_txt = pending_temp_remark
-                    p_seq_m = re.match(r"^(\d+)\s+", s_l)
-                    p_seq = p_seq_m.group(1) if p_seq_m else None
-                    no_cmds = ([f"no {r_seq}", f"no {p_seq}"] if (r_seq and p_seq)
-                               else [f"no {p_seq}"] if p_seq else [f"no {s_l}"])
-                    impl_tmp = ["configure terminal", f"ip access-list extended {wan_acl}", *no_cmds, "end"]
-                    roll_tmp = ["configure terminal", f"ip access-list extended {wan_acl}", s_l, "end"]
+                    if is_asa:
+                        impl_p = ["configure terminal", f"no {s_l}", "end"]
+                        roll_p = ["configure terminal", s_l, "end"]
+                    else:
+                        no_cmds = ([f"no {r_seq}", f"no {seq_num}"] if (r_seq and seq_num)
+                                   else [f"no {seq_num}"] if seq_num else [f"no {s_l}"])
+                        impl_p = ["configure terminal", f"ip access-list extended {line_acl}", *no_cmds, "end"]
+                        roll_p = ["configure terminal", f"ip access-list extended {line_acl}", s_l, "end"]
                     findings.append(HallazgoFirewall(
                         id_hallazgo=next_id(),
-                        acl_o_componente=wan_acl,
+                        acl_o_componente=line_acl,
                         linea_o_regla_afectada=s_l,
-                        severidad=SeveridadEnum.ALTA,
-                        categoria_problema="Regla Temporal Vencida sin Retirar (Acceso Externo)",
+                        severidad=sev_p,
+                        categoria_problema=f"Regla Temporal Vencida sin Retirar ({svc_name} {port_lbl.split()[1] if ' ' in port_lbl else port_lbl})",
                         confirmado_por_batfish=True,
                         desglose_visual=[DesgloseReglaVisual(
-                            rol="Acceso Temporal Expirado", secuencia=p_seq or "tmp", accion="PERMIT",
-                            protocolo="tcp", origen="proveedor externo", destino="servidor DMZ", puerto="eq 3389",
-                            estado_flujo=f"Ticket vencido ({r_txt})",
+                            rol="Acceso Temporal Expirado", secuencia=seq_num or "tmp", accion="PERMIT",
+                            protocolo="tcp", origen="any" if is_any_src else "proveedor externo",
+                            destino="servidor DMZ", puerto=port_lbl, estado_flujo=f"Ticket vencido ({r_txt})",
                         )],
-                        punto_critico_error=f"La regla '{s_l}' asociada al comentario '{r_txt}' permanece activa en {wan_acl}.",
+                        punto_critico_error=f"La regla '{s_l}' asociada al comentario '{r_txt}' expone {svc_name} en {line_acl}.",
                         controles_normativos=[
                             "CIS-IOS-3.1.2 - Revocación de Accesos Temporales: Exige retirar reglas de soporte una vez cerrado el ticket.",
+                            *ctrls_p[:1],
                         ],
-                        diagnostico_tecnico=f"Acceso puntual documentado como '{r_txt}' que sigue abriendo puertos sensibles desde el exterior.",
-                        como_mejora_la_red="Revoca el acceso externo residual hacia la DMZ y limpia el comentario vencido.",
+                        diagnostico_tecnico=f"Acceso puntual documentado como '{r_txt}' que sigue exponiendo {svc_name} desde el exterior.",
+                        como_mejora_la_red=f"Revoca el acceso externo residual de {svc_name} hacia la DMZ y limpia el comentario vencido.",
                         nivel_impacto_operativo=NivelImpactoEnum.NULO,
                         analisis_blast_radius="El ticket asociado ya se encuentra vencido; impacto operativo nulo.",
                         plan_a_recomendado=OpcionDecision(
                             nombre_plan="Plan A (Revocación de Regla Temporal Vencida)",
                             descripcion_accion="Eliminar la regla temporal y su comentario del bloque ACL.",
-                            efecto_en_red="Cierra el puerto expuesto al tercero externo.",
-                            comandos_cli_implementacion=impl_tmp,
-                            comandos_cli_rollback=roll_tmp,
+                            efecto_en_red=f"Cierra el puerto {svc_name} expuesto al tercero externo.",
+                            comandos_cli_implementacion=impl_p,
+                            comandos_cli_rollback=roll_p,
                         ),
                         plan_b_conservador=OpcionDecision(
                             nombre_plan="Plan B (Revocación con Monitoreo)",
                             descripcion_accion="Retirar la regla temporal expirada de la ACL perimetral.",
                             efecto_en_red="Elimina el vector de acceso olvidado.",
-                            comandos_cli_implementacion=impl_tmp,
-                            comandos_cli_rollback=roll_tmp,
+                            comandos_cli_implementacion=impl_p,
+                            comandos_cli_rollback=roll_p,
+                        ),
+                    ))
+                else:
+                    if is_asa:
+                        impl_p = ["configure terminal", f"no {s_l}", "end"]
+                        roll_p = ["configure terminal", s_l, "end"]
+                    else:
+                        target_no = f"no {seq_num}" if seq_num else f"no {s_l}"
+                        impl_p = ["configure terminal", f"ip access-list extended {line_acl}", target_no, "end"]
+                        roll_p = ["configure terminal", f"ip access-list extended {line_acl}", s_l, "end"]
+                    eff_imp = NivelImpactoEnum.BAJO if is_any_src else imp_p
+                    findings.append(HallazgoFirewall(
+                        id_hallazgo=next_id(),
+                        acl_o_componente=line_acl,
+                        linea_o_regla_afectada=s_l,
+                        severidad=sev_p,
+                        categoria_problema=cat_p,
+                        confirmado_por_batfish=True,
+                        desglose_visual=[DesgloseReglaVisual(
+                            rol="Regla Expuesta en WAN", secuencia=seq_num or "WAN", accion="PERMIT",
+                            protocolo="tcp", origen="any" if is_any_src else "origen externo",
+                            destino="router/perímetro", puerto=port_lbl,
+                            estado_flujo=f"Expone {svc_name} hacia Internet/WAN",
+                        )],
+                        punto_critico_error=f"La regla '{s_l}' en {line_acl} expone {svc_name} ({port_lbl}) hacia la interfaz WAN.",
+                        controles_normativos=ctrls_p,
+                        diagnostico_tecnico=f"Permitir '{s_l}' en {line_acl} habilita escaneos, fuerza bruta o explotación directa de {svc_name} desde Internet.",
+                        como_mejora_la_red=f"Cierra el puerto de {svc_name} en la interfaz externa eliminando la superficie de ataque directa en WAN.",
+                        nivel_impacto_operativo=eff_imp,
+                        analisis_blast_radius=(
+                            f"Ningún servicio público legítimo requiere {svc_name} abierto a Internet."
+                            if is_any_src
+                            else f"Verificar si el tercero requiere acceso de {svc_name}; de ser así, migrar a acceso mediante VPN."
+                        ),
+                        plan_a_recomendado=OpcionDecision(
+                            nombre_plan=f"Plan A (Eliminación Inmediata de {svc_name} en WAN)",
+                            descripcion_accion=f"Remover la regla que permite {svc_name} en la ACL perimetral.",
+                            efecto_en_red=f"Bloquea todo intento de conexión entrante de {svc_name} desde la WAN.",
+                            comandos_cli_implementacion=impl_p,
+                            comandos_cli_rollback=roll_p,
+                        ),
+                        plan_b_conservador=OpcionDecision(
+                            nombre_plan=f"Plan B (Cierre de {svc_name} con Registro en SIEM)",
+                            descripcion_accion=f"Eliminar el permiso abierto de {svc_name} y habilitar trazabilidad de intentos en el perímetro.",
+                            efecto_en_red=f"Bloquea {svc_name} en WAN y mantiene visibilidad en Syslog.",
+                            comandos_cli_implementacion=impl_p,
+                            comandos_cli_rollback=roll_p,
                         ),
                     ))
                 pending_temp_remark = None
+                continue
+
+            if pending_temp_remark:
+                r_seq, r_txt = pending_temp_remark
+                if is_asa:
+                    impl_tmp = ["configure terminal", f"no {s_l}", "end"]
+                    roll_tmp = ["configure terminal", s_l, "end"]
+                else:
+                    no_cmds = ([f"no {r_seq}", f"no {seq_num}"] if (r_seq and seq_num)
+                               else [f"no {seq_num}"] if seq_num else [f"no {s_l}"])
+                    impl_tmp = ["configure terminal", f"ip access-list extended {line_acl}", *no_cmds, "end"]
+                    roll_tmp = ["configure terminal", f"ip access-list extended {line_acl}", s_l, "end"]
+                findings.append(HallazgoFirewall(
+                    id_hallazgo=next_id(),
+                    acl_o_componente=line_acl,
+                    linea_o_regla_afectada=s_l,
+                    severidad=SeveridadEnum.ALTA,
+                    categoria_problema="Regla Temporal Vencida sin Retirar (Acceso Externo)",
+                    confirmado_por_batfish=True,
+                    desglose_visual=[DesgloseReglaVisual(
+                        rol="Acceso Temporal Expirado", secuencia=seq_num or "tmp", accion="PERMIT",
+                        protocolo="tcp", origen="proveedor externo", destino="servidor DMZ", puerto="-",
+                        estado_flujo=f"Ticket vencido ({r_txt})",
+                    )],
+                    punto_critico_error=f"La regla '{s_l}' asociada al comentario '{r_txt}' permanece activa en {line_acl}.",
+                    controles_normativos=[
+                        "CIS-IOS-3.1.2 - Revocación de Accesos Temporales: Exige retirar reglas de soporte una vez cerrado el ticket.",
+                    ],
+                    diagnostico_tecnico=f"Acceso puntual documentado como '{r_txt}' que sigue abriendo puertos sensibles desde el exterior.",
+                    como_mejora_la_red="Revoca el acceso externo residual hacia la DMZ y limpia el comentario vencido.",
+                    nivel_impacto_operativo=NivelImpactoEnum.NULO,
+                    analisis_blast_radius="El ticket asociado ya se encuentra vencido; impacto operativo nulo.",
+                    plan_a_recomendado=OpcionDecision(
+                        nombre_plan="Plan A (Revocación de Regla Temporal Vencida)",
+                        descripcion_accion="Eliminar la regla temporal y su comentario del bloque ACL.",
+                        efecto_en_red="Cierra el puerto expuesto al tercero externo.",
+                        comandos_cli_implementacion=impl_tmp,
+                        comandos_cli_rollback=roll_tmp,
+                    ),
+                    plan_b_conservador=OpcionDecision(
+                        nombre_plan="Plan B (Revocación con Monitoreo)",
+                        descripcion_accion="Retirar la regla temporal expirada de la ACL perimetral.",
+                        efecto_en_red="Elimina el vector de acceso olvidado.",
+                        comandos_cli_implementacion=impl_tmp,
+                        comandos_cli_rollback=roll_tmp,
+                    ),
+                ))
+            pending_temp_remark = None
 
         # 3. Permisividad excesiva en LAN (permit ip any any)
         for line in sanitized_config.splitlines():
