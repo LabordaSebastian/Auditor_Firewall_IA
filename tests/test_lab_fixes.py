@@ -201,3 +201,55 @@ def test_deterministic_detects_asa_wan_ssh_and_ignores_established_and_remediate
     topo_rem = CiscoTopologyExtractor(san_rem).extract_topology()
     rep_rem = DeterministicFirewallAdvisor().analyze(san_rem, topo_rem, [])
     assert rep_rem.resumen.total_hallazgos == 0
+
+
+def test_whatif_plan_c_and_rollback_work_without_sequence_numbers():
+    """En configs exportadas de Packet Tracer (sin secuencias), What-If + Plan C elimina 'permit ip any any' y el rollback la restaura limpia."""
+    import re as _re
+    from pathlib import Path
+    from src.config_patcher import apply_commands
+    from src.deterministic_advisor import DeterministicFirewallAdvisor
+
+    _bf()  # omite si Batfish no está activo
+    raw = Path("validacion_laboratorio_packet_tracer/configs/r-borde-corp_vulnerable.cfg").read_text(encoding="utf-8")
+    pt_lines = []
+    for ln in raw.splitlines():
+        if "remark Acceso temporal" in ln:
+            continue
+        pt_lines.append(_re.sub(r"^(\s+)\d+\s+((?:permit|deny)\s+)", r"\1\2", ln))
+    pt_cfg = "\n".join(pt_lines) + "\n"
+
+    s1 = service.run_audit(pt_cfg, "pt_no_seq.cfg", sanitize=True, use_ai=False)
+    lan = next(h for h in s1.report.hallazgos if h.acl_o_componente == "ACL_LAN_IN")
+    assert "no 20" not in lan.plan_a_recomendado.comandos_cli_implementacion
+    assert "no permit ip any any" in lan.plan_a_recomendado.comandos_cli_implementacion
+
+    dictamen = DeterministicFirewallAdvisor().consult_exception(
+        lan,
+        s1.topology,
+        "La VLAN 10 de usuarios necesita salir a Internet con destino any, bloqueando VLAN 20 de Gestión y DMZ.",
+    )
+    assert "no 20" not in dictamen.plan_c_adaptado.comandos_cli_implementacion
+    assert "no permit ip any any" in dictamen.plan_c_adaptado.comandos_cli_implementacion
+    s1.cache.setdefault("plan_c", {})[lan.id_hallazgo] = dictamen.plan_c_adaptado
+
+    decs = {h.id_hallazgo: ("C" if h.id_hallazgo == lan.id_hallazgo else "A") for h in s1.report.hallazgos}
+    wi = service.what_if(s1, decs)
+    rem_script = wi["scripts"]["remediacion"]
+    roll_script = wi["scripts"]["rollback"]
+    assert "no 20" not in rem_script
+    assert "no permit ip any any" in rem_script
+
+    cambios_iso = {(c["origen"], c["destino"], c["despues"]) for c in (wi["aislamiento"] or {}).get("cambios", [])}
+    assert ("LAN", "GESTION", "AISLADO") in cambios_iso
+
+    cfg_after = apply_commands(pt_cfg, rem_script.splitlines())
+    s2 = service.run_audit(cfg_after, "pt_no_seq_rem.cfg", sanitize=True, use_ai=False)
+    assert s2.report.resumen.score_seguridad_actual >= 90
+    assert len(s2.report.hallazgos) == 0
+    assert len(s2.math_findings) == 0
+
+    cfg_rolled = apply_commands(cfg_after, roll_script.splitlines())
+    lan_block = cfg_rolled.split("ip access-list extended ACL_LAN_IN", 1)[1].split("!", 1)[0].split("end", 1)[0]
+    lan_rules = [ln.strip() for ln in lan_block.splitlines() if ln.strip() and not ln.strip().startswith("ip access-list")]
+    assert lan_rules == ["permit ip any any"]

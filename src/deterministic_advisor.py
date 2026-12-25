@@ -599,8 +599,50 @@ class DeterministicFirewallAdvisor:
             s_line = line.strip()
             if re.match(r"^(?:\d+\s+)?permit\s+ip\s+any\s+any\b", s_line, re.IGNORECASE):
                 seq_m = re.match(r"^(\d+)\s+", s_line)
-                seq_num = seq_m.group(1) if seq_m else "20"
+                seq_num = seq_m.group(1) if seq_m else None
                 acl_lan = next((a for a in topology.acls_activas if "LAN" in a.upper() or "INSIDE" in a.upper()), topology.acls_activas[-1] if topology.acls_activas else "ACL_LAN_IN")
+                if seq_num:
+                    lan_impl_a = [
+                        "configure terminal", f"ip access-list extended {acl_lan}", f"no {seq_num}",
+                        f"{seq_num} permit tcp {lan_net_ip} 0.0.0.255 {dmz_net_ip} 0.0.0.255 eq 443",
+                        "30 deny ip any any log", "end",
+                    ]
+                    lan_roll_a = [
+                        "configure terminal", f"ip access-list extended {acl_lan}", "no 30", f"no {seq_num}",
+                        f"{seq_num} permit ip any any", "end",
+                    ]
+                    lan_impl_b = [
+                        "configure terminal", f"ip access-list extended {acl_lan}", f"no {seq_num}",
+                        f"{seq_num} deny tcp any any eq 445 log",
+                        f"{int(seq_num)+5} permit ip {lan_net_ip} 0.0.0.255 any", "end",
+                    ]
+                    lan_roll_b = [
+                        "configure terminal", f"ip access-list extended {acl_lan}",
+                        f"no {seq_num}", f"no {int(seq_num)+5}", f"{seq_num} permit ip any any", "end",
+                    ]
+                else:
+                    lan_impl_a = [
+                        "configure terminal", f"ip access-list extended {acl_lan}", f"no {s_line}",
+                        f"permit tcp {lan_net_ip} 0.0.0.255 {dmz_net_ip} 0.0.0.255 eq 443",
+                        "deny ip any any log", "end",
+                    ]
+                    lan_roll_a = [
+                        "configure terminal", f"ip access-list extended {acl_lan}",
+                        "no deny ip any any log",
+                        f"no permit tcp {lan_net_ip} 0.0.0.255 {dmz_net_ip} 0.0.0.255 eq 443",
+                        s_line, "end",
+                    ]
+                    lan_impl_b = [
+                        "configure terminal", f"ip access-list extended {acl_lan}", f"no {s_line}",
+                        "deny tcp any any eq 445 log",
+                        f"permit ip {lan_net_ip} 0.0.0.255 any", "end",
+                    ]
+                    lan_roll_b = [
+                        "configure terminal", f"ip access-list extended {acl_lan}",
+                        f"no permit ip {lan_net_ip} 0.0.0.255 any",
+                        "no deny tcp any any eq 445 log",
+                        s_line, "end",
+                    ]
                 findings.append(HallazgoFirewall(
                     id_hallazgo=next_id(),
                     acl_o_componente=acl_lan,
@@ -609,7 +651,7 @@ class DeterministicFirewallAdvisor:
                     categoria_problema="Permisividad Excesiva (permit ip any any)",
                     confirmado_por_batfish=False,
                     desglose_visual=[DesgloseReglaVisual(
-                        rol="Regla Única", secuencia=seq_num, accion="PERMIT", protocolo="ip",
+                        rol="Regla Única", secuencia=seq_num or "-", accion="PERMIT", protocolo="ip",
                         origen="any", destino="any", puerto="todos", estado_flujo="Sin segmentación interna ni control anti-spoofing",
                     )],
                     punto_critico_error=f"La regla '{s_line}' en {acl_lan} permite cualquier protocolo, origen y destino sin segmentar la DMZ.",
@@ -628,29 +670,15 @@ class DeterministicFirewallAdvisor:
                         nombre_plan="Plan A (Segmentación Estricta LAN ➔ DMZ)",
                         descripcion_accion="Acotar el origen a la subred LAN y permitir solo HTTPS hacia la DMZ.",
                         efecto_en_red="Máximo aislamiento interno; bloquea tráfico no declarado.",
-                        comandos_cli_implementacion=[
-                            "configure terminal", f"ip access-list extended {acl_lan}", f"no {seq_num}",
-                            f"{seq_num} permit tcp {lan_net_ip} 0.0.0.255 {dmz_net_ip} 0.0.0.255 eq 443",
-                            "30 deny ip any any log", "end",
-                        ],
-                        comandos_cli_rollback=[
-                            "configure terminal", f"ip access-list extended {acl_lan}", "no 30", f"no {seq_num}",
-                            f"{seq_num} permit ip any any", "end",
-                        ],
+                        comandos_cli_implementacion=lan_impl_a,
+                        comandos_cli_rollback=lan_roll_a,
                     ),
                     plan_b_conservador=OpcionDecision(
                         nombre_plan="Plan B (Salida Flexible a Internet + Origen LAN Acotado)",
                         descripcion_accion="Mantener destino 'any' para navegación web/DNS de usuarios pero acotar el origen a la subred LAN y bloquear SMB/Telnet.",
                         efecto_en_red="Cero corte de navegación a Internet y protección contra spoofing y propagación SMB.",
-                        comandos_cli_implementacion=[
-                            "configure terminal", f"ip access-list extended {acl_lan}", f"no {seq_num}",
-                            f"{seq_num} deny tcp any any eq 445 log",
-                            f"{int(seq_num)+5} permit ip {lan_net_ip} 0.0.0.255 any", "end",
-                        ],
-                        comandos_cli_rollback=[
-                            "configure terminal", f"ip access-list extended {acl_lan}",
-                            f"no {seq_num}", f"no {int(seq_num)+5}", f"{seq_num} permit ip any any", "end",
-                        ],
+                        comandos_cli_implementacion=lan_impl_b,
+                        comandos_cli_rollback=lan_roll_b,
                     ),
                 ))
                 break
@@ -795,21 +823,23 @@ class DeterministicFirewallAdvisor:
 
         # Caso 1: Salida de zona segura a menos segura (LAN -> WAN) donde el usuario pide mantener destino 'any'
         if "LAN" in finding.sentido_flujo_zonas.upper() or any(w in just_low for w in ("salida", "internet", "naveg", "lan", "segura", "any")):
-            seq_m = re.match(r"^\s*(\d+)\s+", finding.linea_o_regla_afectada or "")
-            seq_num = seq_m.group(1) if seq_m else "20"
+            orig_rule = (finding.linea_o_regla_afectada or "permit ip any any").strip()
+            seq_m = re.match(r"^(\d+)\s+", orig_rule)
+            seq_num = seq_m.group(1) if seq_m else None
             mgmt_subnet = next((z["subred"] for z in zones if z["zona"] == "GESTION"), None)
             mgmt_ip = mgmt_subnet.split("/")[0] if mgmt_subnet else None
             if is_asa:
-                cmds = [
-                    "configure terminal",
+                asa_rules = [
                     f"access-list {acl} extended deny tcp any any eq 445 log",
                     f"access-list {acl} extended deny tcp any {dmz_ip} 255.255.255.0 eq 3306 log",
                     f"access-list {acl} extended permit tcp {lan_ip} 255.255.255.0 any eq 80",
                     f"access-list {acl} extended permit tcp {lan_ip} 255.255.255.0 any eq 443",
                     f"access-list {acl} extended permit udp {lan_ip} 255.255.255.0 any eq 53",
-                    "end",
                 ]
-            else:
+                cmds = ["configure terminal", *asa_rules, "end"]
+                roll_c = ["configure terminal", *[f"no {r}" for r in reversed(asa_rules)], "end"]
+            elif seq_num:
+                seqs_c = (["12"] if mgmt_ip else []) + ["15", "18", "20", "22", "24", "26", "30"]
                 cmds = [
                     "configure terminal",
                     f"ip access-list extended {acl}",
@@ -824,6 +854,26 @@ class DeterministicFirewallAdvisor:
                     "30 deny ip any any log",
                     "end",
                 ]
+                roll_c = [
+                    "configure terminal",
+                    f"ip access-list extended {acl}",
+                    *[f"no {s}" for s in reversed(seqs_c)],
+                    orig_rule,
+                    "end",
+                ]
+            else:
+                rules_c = [
+                    *([f"deny ip any {mgmt_ip} 0.0.0.255 log"] if mgmt_ip else []),
+                    f"deny tcp any {dmz_ip} 0.0.0.255 eq 22 log",
+                    "deny tcp any any eq 445 log",
+                    f"permit tcp {lan_ip} 0.0.0.255 any eq 80",
+                    f"permit tcp {lan_ip} 0.0.0.255 any eq 443",
+                    f"permit udp {lan_ip} 0.0.0.255 any eq 53",
+                    f"permit icmp {lan_ip} 0.0.0.255 any",
+                    "deny ip any any log",
+                ]
+                cmds = ["configure terminal", f"ip access-list extended {acl}", f"no {orig_rule}", *rules_c, "end"]
+                roll_c = ["configure terminal", f"ip access-list extended {acl}", *[f"no {r}" for r in reversed(rules_c)], orig_rule, "end"]
             return DictamenExcepcionIA(
                 id_hallazgo=finding.id_hallazgo,
                 justificacion_usuario=justificacion,
@@ -845,7 +895,7 @@ class DeterministicFirewallAdvisor:
                     descripcion_accion="Permite destino 'any' desde la subred LAN para servicios de salida a Internet, bloqueando SMB/445 y acotando el origen.",
                     efecto_en_red="Preserva el 100 % de la libertad de navegación hacia Internet mientras impide spoofing y movimiento lateral.",
                     comandos_cli_implementacion=cmds,
-                    comandos_cli_rollback=finding.plan_a_recomendado.comandos_cli_rollback,
+                    comandos_cli_rollback=roll_c,
                 ),
                 fuente="deterministico",
             )

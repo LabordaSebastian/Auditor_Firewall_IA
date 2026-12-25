@@ -102,3 +102,9 @@ def test_assets_are_versioned_and_served():
     c = TestClient(app)
     assert c.get("/static/css/styles.css").status_code == 200 and ".mainnav" in c.get("/static/css/styles.css").text
     assert c.get("/").status_code == 200
+
+
+def test_model_modal_hides_empty_layer3_edges_notice():
+    assert "Modelo de red (interfaces · rutas)" in HTML
+    assert "Snapshot de un único dispositivo" not in JS
+    assert "m.enlaces_l3.length" in JS

@@ -49,6 +49,10 @@
   * `[ ]` Detener Batfish (`docker compose stop`), ejecutar `.venv/bin/python -m src.cli audit ...` y verificar que indique `docker compose up` (sin `-d`). Volver a iniciar con `docker compose up`.
   * `[ ]` Pegar `show running-config` de `R-BORDE-CORP` en el dashboard y verificar los **7 hallazgos** (incluyendo `TCP/3389`).
 
+> **Nota de cierre post-Fase 1 (2026-12-25):** Durante las pruebas manuales sobre el `show running-config` real de Packet Tracer se resolvieron además dos ajustes puntuales:
+> 1. **Opción A — Modelo de red (`interfaces · rutas`):** en [`src/web/templates/index.html`](../src/web/templates/index.html) y [`src/web/static/js/app.js`](../src/web/static/js/app.js) se renombró el botón `#btnModel` y se ocultó la sección `Adyacencias L3 (layer3Edges)` cuando viene vacía (`total_enlaces == 0`), evitando ruido en auditorías de un único dispositivo.
+> 2. **Fix `ACL_LAN_IN` sin secuencias + rollback Plan C:** en [`src/deterministic_advisor.py`](../src/deterministic_advisor.py), cuando `permit ip any any` no trae número de secuencia (exportación de Packet Tracer), Plan A, Plan B y Plan C ahora generan `no permit ip any any` (en lugar de `no 20`) y el Plan C incluye un rollback completo que elimina todas las reglas que agregó (tanto con secuencias como sin ellas, y en ASA).
+
 ---
 
 ### Fase 2 — Simulador *Camino del Paquete* Intuitivo y Diagnóstico de Retorno T5 (Obs. 3 y 4)

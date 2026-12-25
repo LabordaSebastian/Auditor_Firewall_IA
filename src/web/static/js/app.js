@@ -791,7 +791,7 @@ async function runTestFilter() {
   } finally { $('btnTf').disabled = false; }
 }
 
-const showModel = () => batfishModal('Modelo de red en Batfish (routes · layer3Edges · interfaces)', async () => {
+const showModel = () => batfishModal('Modelo de red en Batfish (interfaces · rutas)', async () => {
   const m = await api(`/api/session/${S.id}/model`);
   const ifaces = `<table><thead><tr><th>Interfaz (Batfish)</th><th>Dirección</th><th>Estado</th><th>ACL in</th><th>ACL out</th><th>Descripción</th></tr></thead><tbody>${m.interfaces.map((i) => `
     <tr><td style="font-family:var(--mono)">${esc(i.nodo)}[${esc(i.interfaz)}]</td><td style="font-family:var(--mono)">${esc(i.prefijo || '—')}</td>
@@ -799,13 +799,13 @@ const showModel = () => batfishModal('Modelo de red en Batfish (routes · layer3
   const routes = m.rutas.length ? `<table><thead><tr><th>Red</th><th>Next hop</th><th>Protocolo</th><th>AD</th><th>Métrica</th><th>VRF</th></tr></thead><tbody>${m.rutas.map((r) => `
     <tr><td style="font-family:var(--mono)">${esc(r.red)}</td><td style="font-family:var(--mono);font-size:.78rem">${esc(r.next_hop)}</td><td><b>${esc(r.protocolo)}</b></td>
     <td>${r.admin_distance ?? '—'}</td><td>${r.metrica ?? '—'}</td><td>${esc(r.vrf)}</td></tr>`).join('')}</tbody></table>` : '<div class="empty">Sin rutas en el modelo.</div>';
-  const edges = m.enlaces_l3.length ? `<table><thead><tr><th>Interfaz</th><th>IPs</th><th>Interfaz remota</th><th>IPs remotas</th></tr></thead><tbody>${m.enlaces_l3.map((e) => `
-    <tr><td>${esc(e.nodo)}[${esc(e.interfaz)}]</td><td>${esc(e.ips.join(', '))}</td><td>${esc(e.nodo_remoto)}[${esc(e.interfaz_remota)}]</td><td>${esc(e.ips_remotas.join(', '))}</td></tr>`).join('')}</tbody></table>` :
-    '<div class="alert warn">ℹ️ Snapshot de un único dispositivo: Batfish no deduce adyacencias L3 (layer3Edges vacío). Al cargar varios equipos, aquí aparecen los enlaces cara a cara.</div>';
+  const edgesSection = m.enlaces_l3.length
+    ? `<p class="block-label">Adyacencias L3 · bf.q.layer3Edges() (${m.total_enlaces})</p><table><thead><tr><th>Interfaz</th><th>IPs</th><th>Interfaz remota</th><th>IPs remotas</th></tr></thead><tbody>${m.enlaces_l3.map((e) => `
+      <tr><td>${esc(e.nodo)}[${esc(e.interfaz)}]</td><td>${esc(e.ips.join(', '))}</td><td>${esc(e.nodo_remoto)}[${esc(e.interfaz_remota)}]</td><td>${esc(e.ips_remotas.join(', '))}</td></tr>`).join('')}</tbody></table>`
+    : '';
   return `<p class="meta">Así interpreta Batfish la configuración. En ASA las interfaces se modelan por su <code>nameif</code>; el Digital Twin las resuelve automáticamente.</p>
     <p class="block-label">Interfaces modeladas (${m.interfaces.length})</p>${ifaces}
-    <p class="block-label">Tabla de enrutamiento · bf.q.routes() (${m.total_rutas})</p>${routes}
-    <p class="block-label">Adyacencias L3 · bf.q.layer3Edges() (${m.total_enlaces})</p>${edges}`;
+    <p class="block-label">Tabla de enrutamiento · bf.q.routes() (${m.total_rutas})</p>${routes}${edgesSection}`;
 });
 
 /* ---------------------------------------------------------------- Grafo topológico con física elástica */
