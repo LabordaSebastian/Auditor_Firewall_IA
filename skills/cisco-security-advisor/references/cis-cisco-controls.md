@@ -8,6 +8,9 @@ Este documento contiene la matriz de referencia para fundamentar los hallazgos d
 | :--- | :--- | :--- | :--- |
 | **CIS-IOS-1.1.1** | Deshabilitar protocolos de gestión en texto plano (Telnet) y forzar SSHv2 | IOS / IOS-XE | CRÍTICA |
 | **CIS-IOS-1.1.2** | Restringir el acceso a terminales virtuales (VTY) mediante ACL (`access-class in`) | IOS / IOS-XE | ALTA |
+| **CIS-IOS-1.3.1** | Habilitar `service password-encryption` para impedir contraseñas locales en texto plano | IOS / IOS-XE | MEDIA |
+| **CIS-IOS-1.3.2** | Utilizar `enable secret` en lugar de `enable password` (eliminar `enable password`) | IOS / IOS-XE | ALTA |
+| **CIS-IOS-1.5.1** | Eliminar comunidades SNMP por defecto (`public`/`private`), evitar `RW` y restringir SNMP con ACL o migrar a SNMPv3 | IOS / IOS-XE / ASA | ALTA |
 | **CIS-IOS-2.1.1** | Aplicar regla explícita de descarte con log al final de toda ACL (`deny ip any any log`) | IOS / IOS-XE | MEDIA |
 | **CIS-IOS-2.2.3** | Prohibir el uso de `permit ip any any` en interfaces con tráfico no confiable | IOS / IOS-XE | CRÍTICA |
 | **CIS-IOS-3.1.4** | Eliminar reglas huérfanas, reglas solapadas (*shadowed*) y comentarios vencidos | IOS / IOS-XE | BAJA / MEDIA |

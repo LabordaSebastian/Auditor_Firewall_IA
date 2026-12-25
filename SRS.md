@@ -447,3 +447,13 @@ cisco-ai-firewall-auditor/
   3. Actualizar todos los mensajes de error y documentación (`src/cli.py`, `src/web/routes.py`, `README.md`) a `docker compose up`.
 * **Impacto:** Garantiza los 7 hallazgos esperados incluso sobre `running-config` limpios exportados desde Packet Tracer y alinea los mensajes de arranque de Batfish.
 
+### ADR-011 (2026-12-25): Hardening Global de Credenciales y SNMP (Zero-Leak + Skill + Determinístico) (`RNF-01 · RF-04 · RF-16`)
+* **Estado:** Aprobado e Implementado.
+* **Contexto:** Al auditar el `show running-config` real de Packet Tracer (`R-BORDE-CORP`), Gemini no reportó `enable password claveinsegura`, `no service password-encryption` ni `snmp-server community public RO` por dos causas: (1) el sanitizador enmascaraba `public` como `<REDACTED_SNMP_COMMUNITY_*>` sin señalar que era una comunidad por defecto, y la regex de `username` no contemplaba `privilege <N>` (potencial fuga de hash); (2) la Skill no enumeraba controles de hardening global en IOS para credenciales ni SNMP.
+* **Decisión Técnica:**
+  1. **Sanitizador Zero-Leak ([src/sanitizer.py](file:///home/ing-laborda/Auditor_Firewall_IA/src/sanitizer.py)):** soportar `privilege <N>` opcional en `username ... secret/password` y etiquetar comunidades `public`/`private` como `<REDACTED_SNMP_DEFAULT_COMMUNITY_*>` preservando el enmascaramiento reversible.
+  2. **Skill y Prompt ([SKILL.md](file:///home/ing-laborda/Auditor_Firewall_IA/skills/cisco-security-advisor/SKILL.md), [cis-cisco-controls.md](file:///home/ing-laborda/Auditor_Firewall_IA/skills/cisco-security-advisor/references/cis-cisco-controls.md), [src/gemini_advisor.py](file:///home/ing-laborda/Auditor_Firewall_IA/src/gemini_advisor.py)):** incorporar `CIS-IOS-1.3.1`, `CIS-IOS-1.3.2` y `CIS-IOS-1.5.1` exigiendo auditar `enable password`, `no service password-encryption` y `snmp-server community`.
+  3. **Motor Determinístico ([src/deterministic_advisor.py](file:///home/ing-laborda/Auditor_Firewall_IA/src/deterministic_advisor.py)) y Parcheo ([src/config_patcher.py](file:///home/ing-laborda/Auditor_Firewall_IA/src/config_patcher.py)):** añadir detectores locales de Hardening Global (Credenciales y SNMP) con soporte de remediación/rollback para directivas globales por prefijo exacto.
+* **Impacto:** Cero fugas en `username privilege secret`, cobertura consistente de hardening global tanto con Gemini como en modo determinístico local y remediación reversible de `R-BORDE-CORP`.
+
+

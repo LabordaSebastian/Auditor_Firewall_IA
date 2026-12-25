@@ -66,12 +66,21 @@ def apply_commands(config_text: str, commands: List[str]) -> str:
             continue
 
         if ctx == -1:
-            # Comando global: 'no <línea>' elimina, otro se agrega al final
-            if cmd.lower().startswith("no "):
+            # Comando global: 'no <línea>' elimina coincidencia exacta o por prefijo de palabras
+            low = cmd.lower()
+            if low.startswith("no "):
                 target = cmd[3:].strip().lower()
-                blocks = [b for b in blocks if b[0].strip().lower() != target]
+                blocks = [
+                    b for b in blocks
+                    if b[0].strip().lower() != target and not b[0].strip().lower().startswith(target + " ")
+                ]
+                if target == "service password-encryption":
+                    blocks.append((cmd, []))
             else:
-                blocks.append((cmd, []))
+                if low == "service password-encryption":
+                    blocks = [b for b in blocks if b[0].strip().lower() != "no service password-encryption"]
+                if not any(b[0].strip().lower() == low for b in blocks):
+                    blocks.append((cmd, []))
             continue
 
         header, children = blocks[ctx]

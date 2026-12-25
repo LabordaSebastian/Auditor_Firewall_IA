@@ -47,6 +47,9 @@ Esta habilidad guía al motor cognitivo en el análisis de configuraciones Cisco
 * **Cisco ASA Management:**
   * Restringir comandos `http <subred> <máscara> <interfaz>` y `ssh <subred> <máscara> <interfaz>`.
   * Validación de comunidades SNMP (`snmp-server community`).
+* **Hardening Global de Credenciales y SNMP (IOS / IOS-XE / ASA):**
+  * **`enable password` y `no service password-encryption`:** Prohibir `enable password` (reemplazar por `enable secret` con hash seguro y eliminar `enable password`) y exigir `service password-encryption` habilitado para evitar contraseñas en texto claro.
+  * **Comunidades SNMP (`snmp-server community`):** Reportar toda comunidad por defecto (`public`, `private` o token `<REDACTED_SNMP_DEFAULT_COMMUNITY_*>`, que indica comunidad por defecto sin exponer el valor real), todo permiso `RW` y cualquier comunidad sin ACL de restricción asociada; recomendar eliminarla, acotarla con ACL de gestión o migrar a SNMPv3.
 
 ### Fase 7: Gestión de Cambios (Blast Radius, Plan A vs. Plan B y Rollback)
 Para cada hallazgo identificado:

@@ -24,7 +24,7 @@ class ConfigSanitizer:
     SECRET_PATTERNS = [
         (re.compile(r"(enable\s+secret(?:\s+\d+)?\s+)(\S+)", re.IGNORECASE), "SECRET"),
         (re.compile(r"(enable\s+password(?:\s+\d+)?\s+)(\S+)", re.IGNORECASE), "PASSWORD"),
-        (re.compile(r"(username\s+\S+\s+(?:secret|password)(?:\s+\d+)?\s+)(\S+)", re.IGNORECASE), "USER_SECRET"),
+        (re.compile(r"(username\s+\S+(?:\s+privilege\s+\d+)?\s+(?:secret|password)(?:\s+\d+)?\s+)(\S+)", re.IGNORECASE), "USER_SECRET"),
         (re.compile(r"(snmp-server\s+community\s+)(\S+)", re.IGNORECASE), "SNMP_COMMUNITY"),
         (re.compile(r"(tacacs-server\s+key(?:\s+\d+)?\s+)(\S+)", re.IGNORECASE), "TACACS_KEY"),
         (re.compile(r"(radius-server\s+key(?:\s+\d+)?\s+)(\S+)", re.IGNORECASE), "RADIUS_KEY"),
@@ -81,7 +81,12 @@ class ConfigSanitizer:
                 if match:
                     prefix = match.group(1)
                     secret_val = match.group(2)
-                    redacted_token = f"<REDACTED_{sec_type}_{secret_counter}>"
+                    effective_type = (
+                        "SNMP_DEFAULT_COMMUNITY"
+                        if sec_type == "SNMP_COMMUNITY" and secret_val.lower() in {"public", "private"}
+                        else sec_type
+                    )
+                    redacted_token = f"<REDACTED_{effective_type}_{secret_counter}>"
                     secret_counter += 1
                     secret_mappings[redacted_token] = secret_val
                     current_line = pattern.sub(f"{prefix}{redacted_token}", current_line)

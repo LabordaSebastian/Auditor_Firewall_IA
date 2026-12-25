@@ -779,6 +779,170 @@ class DeterministicFirewallAdvisor:
                 ),
             ))
 
+        # 6. Hardening Global de Credenciales (enable password / no service password-encryption)
+        if not is_asa:
+            enable_pw_line = next(
+                (l.strip() for l in sanitized_config.splitlines() if re.match(r"^\s*enable\s+password\b", l, re.IGNORECASE)),
+                None,
+            )
+            no_pw_enc_line = next(
+                (l.strip() for l in sanitized_config.splitlines() if re.match(r"^\s*no\s+service\s+password-encryption\b", l, re.IGNORECASE)),
+                None,
+            )
+            if enable_pw_line or no_pw_enc_line:
+                cred_lines = [ln for ln in (enable_pw_line, no_pw_enc_line) if ln]
+                cred_impl = [
+                    "configure terminal",
+                    *(["no enable password"] if enable_pw_line else []),
+                    *(["service password-encryption"] if no_pw_enc_line else []),
+                    "end",
+                ]
+                cred_roll = [
+                    "configure terminal",
+                    *([enable_pw_line] if enable_pw_line else []),
+                    *(["no service password-encryption"] if no_pw_enc_line else []),
+                    "end",
+                ]
+                findings.append(HallazgoFirewall(
+                    id_hallazgo=next_id(),
+                    acl_o_componente="Configuración Global (Credenciales)",
+                    linea_o_regla_afectada=" / ".join(cred_lines),
+                    severidad=SeveridadEnum.ALTA if enable_pw_line else SeveridadEnum.MEDIA,
+                    categoria_problema="Hardening Global (enable password débil / sin password-encryption)",
+                    confirmado_por_batfish=False,
+                    desglose_visual=[DesgloseReglaVisual(
+                        rol="Directiva Global", secuencia="GLOBAL", accion="PERMIT", protocolo="mgmt",
+                        origen="local", destino="config", puerto="-",
+                        estado_flujo="Credenciales privilegiadas expuestas en texto claro o cifrado débil",
+                    )],
+                    punto_critico_error=(
+                        "El dispositivo conserva 'enable password' y/o 'no service password-encryption', "
+                        "permitiendo recuperar credenciales si se accede a la configuración."
+                    ),
+                    controles_normativos=[
+                        "CIS-IOS-1.3.2 - Contraseña Enable Segura: Exige utilizar 'enable secret' y eliminar 'enable password'.",
+                        "CIS-IOS-1.3.1 - Cifrado de Contraseñas Locales: Exige habilitar 'service password-encryption' para evitar texto claro.",
+                        "NIST CSF PR.AC-1 - Gestión de Credenciales: Exige proteger adecuadamente las credenciales privilegiadas del equipo.",
+                    ],
+                    diagnostico_tecnico=(
+                        "Las directivas globales detectadas mantienen contraseñas visibles o fácilmente reversibles en el archivo "
+                        "de configuración (backups, salidas show running-config o sesiones de soporte)."
+                    ),
+                    como_mejora_la_red="Elimina credenciales débiles de modo privilegiado y protege las contraseñas locales en la configuración.",
+                    nivel_impacto_operativo=NivelImpactoEnum.BAJO,
+                    analisis_blast_radius="Verificar que exista un 'enable secret' o usuario privilege 15 con 'secret' antes de eliminar 'enable password'.",
+                    plan_a_recomendado=OpcionDecision(
+                        nombre_plan="Plan A (Eliminar enable password y Activar Cifrado Global)",
+                        descripcion_accion="Remover 'enable password' y habilitar 'service password-encryption'.",
+                        efecto_en_red="Elimina credenciales débiles de modo privilegiado sin cortar sesiones activas.",
+                        comandos_cli_implementacion=cred_impl,
+                        comandos_cli_rollback=cred_roll,
+                    ),
+                    plan_b_conservador=OpcionDecision(
+                        nombre_plan="Plan B (Endurecer Credenciales tras Validar enable secret)",
+                        descripcion_accion="Validar acceso privilegiado por 'secret' antes de ejecutar la limpieza global.",
+                        efecto_en_red="Reduce la exposición de contraseñas sin riesgo de pérdida de acceso.",
+                        comandos_cli_implementacion=cred_impl,
+                        comandos_cli_rollback=cred_roll,
+                    ),
+                ))
+
+        # 7. Hardening Global de SNMP (comunidades por defecto, RW o sin ACL)
+        mgmt_subnet_snmp = next((z["subred"] for z in zones if z["zona"] == "GESTION"), lan_subnet)
+        mgmt_ip_snmp = mgmt_subnet_snmp.split("/")[0]
+        for raw_l in sanitized_config.splitlines():
+            s_l = raw_l.strip()
+            m_snmp = re.match(r"^snmp-server\s+community\s+(\S+)(?:\s+(RO|RW))?(?:\s+(\S+))?", s_l, re.IGNORECASE)
+            if not m_snmp:
+                continue
+            comm, perm, acl_ref = m_snmp.group(1), m_snmp.group(2), m_snmp.group(3)
+            is_default = comm.lower() in {"public", "private"} or "SNMP_DEFAULT_COMMUNITY" in comm.upper()
+            is_rw = (perm or "").upper() == "RW"
+            missing_acl = not is_asa and acl_ref is None
+            if not (is_default or is_rw or missing_acl):
+                continue
+            sev_snmp = SeveridadEnum.ALTA if (is_default or is_rw) else SeveridadEnum.MEDIA
+            cat_snmp = (
+                "Hardening Global (SNMP con comunidad por defecto / sin ACL)"
+                if is_default
+                else "Hardening Global (SNMP sin restricción ACL / permiso RW)"
+            )
+            snmp_impl_a = ["configure terminal", f"no snmp-server community {comm}", "end"]
+            snmp_roll_a = ["configure terminal", s_l, "end"]
+            if is_asa or is_default:
+                snmp_impl_b = snmp_impl_a
+                snmp_roll_b = snmp_roll_a
+                desc_b = (
+                    "Eliminar la comunidad por defecto/insegura y migrar a una comunidad compleja con ACL o SNMPv3."
+                    if is_default
+                    else "Eliminar la comunidad SNMP insegura."
+                )
+            else:
+                snmp_impl_b = [
+                    "configure terminal",
+                    "ip access-list standard ACL_SNMP_RO",
+                    f"10 permit {mgmt_ip_snmp} 0.0.0.255",
+                    f"no snmp-server community {comm}",
+                    f"snmp-server community {comm} RO ACL_SNMP_RO",
+                    "end",
+                ]
+                snmp_roll_b = [
+                    "configure terminal",
+                    f"no snmp-server community {comm}",
+                    s_l,
+                    "no ip access-list standard ACL_SNMP_RO",
+                    "end",
+                ]
+                desc_b = f"Restringir la comunidad SNMP a solo lectura (RO) desde {mgmt_subnet_snmp} mediante ACL_SNMP_RO."
+            findings.append(HallazgoFirewall(
+                id_hallazgo=next_id(),
+                acl_o_componente="Configuración Global (SNMP)",
+                linea_o_regla_afectada=s_l,
+                severidad=sev_snmp,
+                categoria_problema=cat_snmp,
+                confirmado_por_batfish=False,
+                desglose_visual=[DesgloseReglaVisual(
+                    rol="Directiva Global", secuencia="SNMP", accion="PERMIT", protocolo="udp",
+                    origen="any" if missing_acl else "restringido", destino="equipo", puerto="eq 161 (SNMP)",
+                    estado_flujo=(
+                        "Comunidad por defecto expuesta sin ACL"
+                        if is_default
+                        else "Permiso RW o sin filtro ACL de origen"
+                    ),
+                )],
+                punto_critico_error=(
+                    f"La directiva '{s_l}' habilita monitoreo SNMP "
+                    + ("con una comunidad por defecto conocida ('public'/'private')" if is_default else "con acceso excesivo")
+                    + (" y sin ACL de origen." if missing_acl else ".")
+                ),
+                controles_normativos=[
+                    "CIS-IOS-1.5.1 - Hardening SNMP: Exige eliminar comunidades por defecto, evitar RW y restringir SNMP con ACL o migrar a SNMPv3.",
+                    "DISA STIG NET-0810 - Protección de Gestión SNMP: Exige impedir consultas SNMP desde redes no autorizadas.",
+                    "NIST CSF PR.AC-5 - Separación del Plano de Gestión: Exige limitar el acceso de monitoreo solo a servidores NMS dedicados.",
+                ],
+                diagnostico_tecnico=(
+                    "SNMPv1/v2c transmite comunidades en texto claro. Usar comunidades por defecto, permisos RW o no aplicar "
+                    "una ACL permite divulgación de inventario, topología y tablas de enrutamiento (o cambios no autorizados con RW)."
+                ),
+                como_mejora_la_red="Cierra la divulgación de información de gestión y reduce la superficie de reconocimiento.",
+                nivel_impacto_operativo=NivelImpactoEnum.BAJO,
+                analisis_blast_radius="Verificar si existe algún servidor de monitoreo (NMS) consultando esta comunidad antes de eliminarla.",
+                plan_a_recomendado=OpcionDecision(
+                    nombre_plan="Plan A (Eliminar Comunidad SNMP Insegura)",
+                    descripcion_accion="Deshabilitar la comunidad SNMP vulnerable (y migrar a SNMPv3 con autenticación y cifrado si se requiere monitoreo).",
+                    efecto_en_red="Bloquea consultas SNMP no autorizadas al equipo.",
+                    comandos_cli_implementacion=snmp_impl_a,
+                    comandos_cli_rollback=snmp_roll_a,
+                ),
+                plan_b_conservador=OpcionDecision(
+                    nombre_plan="Plan B (Contención SNMP con ACL / Rotación)",
+                    descripcion_accion=desc_b,
+                    efecto_en_red="Reduce la exposición SNMP mientras se coordina la migración a SNMPv3.",
+                    comandos_cli_implementacion=snmp_impl_b,
+                    comandos_cli_rollback=snmp_roll_b,
+                ),
+            ))
+
         penalty = sum({SeveridadEnum.CRITICA: 22, SeveridadEnum.ALTA: 14, SeveridadEnum.MEDIA: 7, SeveridadEnum.BAJA: 3}[h.severidad] for h in findings)
         score_now = max(15, min(95, 100 - penalty))
         score_proj = max(score_now, min(98, score_now + min(penalty, 65)))

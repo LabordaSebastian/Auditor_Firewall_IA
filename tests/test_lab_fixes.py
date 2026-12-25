@@ -141,13 +141,17 @@ def test_deterministic_detects_wan_rdp_without_remark_or_sequences():
         ),
     ]
     rep = DeterministicFirewallAdvisor().analyze(san, topo, math)
-    assert rep.resumen.total_hallazgos == 7
+    assert rep.resumen.total_hallazgos == 9
     rdp = [h for h in rep.hallazgos if "3389" in h.linea_o_regla_afectada or "RDP" in h.categoria_problema]
     assert len(rdp) == 1
     cmds = rdp[0].plan_a_recomendado.comandos_cli_implementacion
     assert cmds[:2] == ["configure terminal", "ip access-list extended ACL_WAN_IN"]
     assert any(c.startswith("no permit tcp ") and "eq 3389" in c for c in cmds)
     assert cmds[-1] == "end"
+    cred = [h for h in rep.hallazgos if "Credenciales" in h.acl_o_componente]
+    snmp = [h for h in rep.hallazgos if "SNMP" in h.acl_o_componente]
+    assert len(cred) == 1 and any("CIS-IOS-1.3.2" in c for c in cred[0].controles_normativos) and any("CIS-IOS-1.3.1" in c for c in cred[0].controles_normativos)
+    assert len(snmp) == 1 and any("CIS-IOS-1.5.1" in c for c in snmp[0].controles_normativos)
 
 
 def test_deterministic_merges_temp_remark_and_rdp_without_duplicating():
@@ -175,10 +179,12 @@ def test_deterministic_merges_temp_remark_and_rdp_without_duplicating():
         ),
     ]
     rep = DeterministicFirewallAdvisor().analyze(san, topo, math)
-    assert rep.resumen.total_hallazgos == 7
+    assert rep.resumen.total_hallazgos == 9
     rdp = [h for h in rep.hallazgos if "3389" in h.linea_o_regla_afectada]
     assert len(rdp) == 1
     assert "Temporal" in rdp[0].categoria_problema and "RDP" in rdp[0].categoria_problema
+    assert any("Credenciales" in h.acl_o_componente for h in rep.hallazgos)
+    assert any("SNMP" in h.acl_o_componente for h in rep.hallazgos)
 
 
 def test_deterministic_detects_asa_wan_ssh_and_ignores_established_and_remediated():
@@ -244,12 +250,18 @@ def test_whatif_plan_c_and_rollback_work_without_sequence_numbers():
     assert ("LAN", "GESTION", "AISLADO") in cambios_iso
 
     cfg_after = apply_commands(pt_cfg, rem_script.splitlines())
+    assert "enable password" not in cfg_after
+    assert "no service password-encryption" not in cfg_after
+    assert "snmp-server community public" not in cfg_after
     s2 = service.run_audit(cfg_after, "pt_no_seq_rem.cfg", sanitize=True, use_ai=False)
     assert s2.report.resumen.score_seguridad_actual >= 90
     assert len(s2.report.hallazgos) == 0
     assert len(s2.math_findings) == 0
 
     cfg_rolled = apply_commands(cfg_after, roll_script.splitlines())
+    assert "enable password claveinsegura" in cfg_rolled
+    assert "no service password-encryption" in cfg_rolled
+    assert "snmp-server community public RO" in cfg_rolled
     lan_block = cfg_rolled.split("ip access-list extended ACL_LAN_IN", 1)[1].split("!", 1)[0].split("end", 1)[0]
     lan_rules = [ln.strip() for ln in lan_block.splitlines() if ln.strip() and not ln.strip().startswith("ip access-list")]
     assert lan_rules == ["permit ip any any"]

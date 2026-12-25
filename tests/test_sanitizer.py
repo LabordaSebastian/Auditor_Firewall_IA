@@ -61,3 +61,21 @@ def test_sanitizer_obfuscates_secrets():
     assert "$1$mERr$hx5rJ7wL9pU3kL2m1o4q." in restored
     assert "MySuperSecretPass" in restored
     assert "PrivateCommunity2024" in restored
+
+
+def test_sanitizer_masks_username_with_privilege_and_flags_default_snmp():
+    sanitizer = ConfigSanitizer()
+    raw = """
+    username admin privilege 15 secret 5 $1$mERr$u95WayLHAe5zyhaNy5yvy1
+    snmp-server community public RO
+    """
+    sanitized, lookup = sanitizer.sanitize(raw)
+
+    assert "$1$mERr$u95WayLHAe5zyhaNy5yvy1" not in sanitized
+    assert "<REDACTED_USER_SECRET_" in sanitized
+    assert "public" not in sanitized
+    assert "<REDACTED_SNMP_DEFAULT_COMMUNITY_" in sanitized
+
+    restored = ConfigSanitizer.desanitize(sanitized, lookup)
+    assert "$1$mERr$u95WayLHAe5zyhaNy5yvy1" in restored
+    assert "snmp-server community public RO" in restored

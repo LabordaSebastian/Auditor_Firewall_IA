@@ -32,3 +32,28 @@ def test_interface_context_adds_child():
     out = apply_commands(IOS_CONFIG, ["interface GigabitEthernet0/1", "ip access-group ACL_LAN_IN in"])
     idx = out.splitlines().index("interface GigabitEthernet0/1")
     assert "ip access-group ACL_LAN_IN in" in out.splitlines()[idx + 1:idx + 5][-1] or any("ACL_LAN_IN" in l for l in out.splitlines()[idx:idx + 5])
+
+
+def test_global_hardening_commands_and_rollback():
+    cfg = """no service password-encryption
+hostname R-GLOBAL
+enable password claveinsegura
+snmp-server community public RO
+end
+"""
+    hardened = apply_commands(
+        cfg,
+        ["configure terminal", "no enable password", "service password-encryption", "no snmp-server community public", "end"],
+    )
+    assert "enable password" not in hardened
+    assert "no service password-encryption" not in hardened
+    assert "\nservice password-encryption\n" in hardened
+    assert "snmp-server community public" not in hardened
+
+    rolled = apply_commands(
+        hardened,
+        ["configure terminal", "enable password claveinsegura", "no service password-encryption", "snmp-server community public RO", "end"],
+    )
+    assert "enable password claveinsegura" in rolled
+    assert "no service password-encryption" in rolled
+    assert "snmp-server community public RO" in rolled

@@ -1,6 +1,6 @@
 # Resultado de la validación automática del laboratorio
 
-* **Fecha:** 2026-12-02 18:44:45
+* **Fecha:** 2026-12-25 18:37:52
 * **Resultado:** ✅ TODAS LAS PRUEBAS PASARON (31/31)
 * **Postura de seguridad:** 15/100 → 95/100
 
@@ -42,7 +42,7 @@
 
 ```cisco
 ! Script consolidado de remediación (centro de decisiones What-If)
-! Equipo: R-BORDE-CORP · 7 cambio(s) en orden top-down
+! Equipo: R-BORDE-CORP · 9 cambio(s) en orden top-down
 
 ! --- FW-DET-003 · Plan A · ACL_WAN_IN (CRITICA) ---
 configure terminal
@@ -73,6 +73,17 @@ configure terminal
 ip access-list extended ACL_WAN_IN
 no 40
 no 50
+end
+
+! --- FW-DET-008 · Plan A · Configuración Global (Credenciales) (ALTA) ---
+configure terminal
+no enable password
+service password-encryption
+end
+
+! --- FW-DET-009 · Plan A · Configuración Global (SNMP) (ALTA) ---
+configure terminal
+no snmp-server community public
 end
 
 ! --- FW-DET-005 · Plan C · ACL_LAN_IN (ALTA) ---
