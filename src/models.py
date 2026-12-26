@@ -143,6 +143,10 @@ class ResumenEjecutivo(BaseModel):
     orden_prioridad_implementacion: List[str] = Field(
         description="Lista ordenada de IDs de hallazgos sugiriendo qué atacar primero"
     )
+    advertencias_cobertura: List[str] = Field(
+        default_factory=list,
+        description="Advertencias de parseo/sintaxis Batfish o cobertura parcial del análisis.",
+    )
 
 
 class ReporteAuditoriaFirewall(BaseModel):
@@ -177,6 +181,14 @@ class ContextoInterfaz(BaseModel):
     acl_out: Optional[str] = None
 
 
+class BloqueVTY(BaseModel):
+    linea: str
+    access_class_in: Optional[str] = None
+    access_class_out: Optional[str] = None
+    transport_input: Optional[str] = None
+    exec_timeout_segundos: Optional[int] = None
+
+
 class ContextoTopologia(BaseModel):
     hostname: str
     dialecto: str
@@ -188,6 +200,8 @@ class ContextoTopologia(BaseModel):
     total_reglas_con_hitcnt: int = 0
     vty_access_class: Optional[str] = None
     vty_transport_input: Optional[str] = None
+    vty_bloques: List[BloqueVTY] = Field(default_factory=list)
+    interfaces_ruta_default: List[str] = Field(default_factory=list)
     total_lineas_config: int = 0
 
 

@@ -81,6 +81,14 @@ class ReportBuilder:
             f"**Dispositivo:** `{res.hostname_detectado}` | **Dialecto:** `{res.dialecto_cisco}` | **Alcance:** `{'Configuración completa (4 dominios)' if topo.es_config_completa else 'Fragmento parcial de ACLs'}`  ",
             f"**Postura de Seguridad Actual:** `{res.score_seguridad_actual}/100` ➔ **Proyectada tras Mitigación:** `{res.score_seguridad_proyectado}/100` (`+{gain_total} pts`)  ",
             f"**Total de Hallazgos:** `{res.total_hallazgos}` (Shadowing/Redundantes: `{shadow_count}` · Reglas Zombi: `{len(topo.reglas_zombi)}` · Puertos Críticos WAN: `{port_count}`)",
+        ]
+        if res.advertencias_cobertura:
+            lines.append("")
+            lines.append(
+                "> ⚠️ **Advertencias de Cobertura / Sintaxis Batfish:** "
+                + " | ".join(res.advertencias_cobertura)
+            )
+        lines.extend([
             "",
             "---",
             "",
@@ -103,7 +111,7 @@ class ReportBuilder:
             f"| **MANAGEMENT_PLANE** | {dom_counts.get('MANAGEMENT_PLANE', 0)} |",
             f"| **HARDENING_GLOBAL** | {dom_counts.get('HARDENING_GLOBAL', 0)} |",
             "",
-        ]
+        ])
 
         # Bloque aditivo de IA si fue generado
         if r.analisis_ia:

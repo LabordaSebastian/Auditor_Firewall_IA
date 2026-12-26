@@ -1,3 +1,4 @@
+import ipaddress
 import json
 import re
 from collections import Counter
@@ -22,7 +23,7 @@ class ConfigSanitizer:
 
     IPV4_PATTERN = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
     _PROSE_PREFIX_PATTERN = re.compile(r"\b(\d{1,3}\.\d{1,3}\.\d{1,3})\.([xX\*])\b")
-    _SECRET_KEYWORDS = ("secret", "password", "community", "key")
+    _SECRET_KEYWORDS = ("secret", "password", "passwd", "community", "key", "snmp-server", "md5")
 
     MAX_DIFF_LINES = 500
 
@@ -30,12 +31,38 @@ class ConfigSanitizer:
         (re.compile(r"(enable\s+secret(?:\s+\d+)?\s+)(\S+)", re.IGNORECASE), "SECRET"),
         (re.compile(r"(enable\s+password(?:\s+\d+)?\s+)(\S+)", re.IGNORECASE), "PASSWORD"),
         (re.compile(r"(username\s+\S+(?:\s+privilege\s+\d+)?\s+(?:secret|password)(?:\s+\d+)?\s+)(\S+)", re.IGNORECASE), "USER_SECRET"),
+        (re.compile(r"(^\s*passwd\s+)(\S+)", re.IGNORECASE), "ASA_PASSWD"),
         (re.compile(r"(snmp-server\s+community\s+)(\S+)", re.IGNORECASE), "SNMP_COMMUNITY"),
+        (re.compile(r"(snmp-server\s+host\s+\S+.*?\bcommunity\s+)(\S+)", re.IGNORECASE), "SNMP_HOST_COMMUNITY"),
+        (
+            re.compile(
+                r"^(?!.*\bversion\s+3\b)(snmp-server\s+host\s+\S+(?:\s+vrf\s+\S+)?(?:\s+(?:traps|informs))?(?:\s+version\s+(?:1|2c))?\s+)"
+                r"(?!version\b|vrf\b|traps\b|informs\b|poll\b|community\b|udp-port\b)(\S+)",
+                re.IGNORECASE,
+            ),
+            "SNMP_HOST_COMMUNITY",
+        ),
+        (re.compile(r"(snmp-server\s+user\s+\S+.*?\bauth\s+(?:md5|sha|sha-256)\s+)(\S+)", re.IGNORECASE), "SNMPV3_AUTH"),
+        (re.compile(r"(snmp-server\s+user\s+\S+.*?\bpriv\s+(?:des|3des|aes\s+\d+)\s+)(\S+)", re.IGNORECASE), "SNMPV3_PRIV"),
         (re.compile(r"(tacacs-server\s+key(?:\s+\d+)?\s+)(\S+)", re.IGNORECASE), "TACACS_KEY"),
         (re.compile(r"(radius-server\s+key(?:\s+\d+)?\s+)(\S+)", re.IGNORECASE), "RADIUS_KEY"),
-        (re.compile(r"(pre-shared-key(?:\s+\d+)?\s+)(\S+)", re.IGNORECASE), "PSK_KEY"),
+        (
+            re.compile(
+                r"((?:ikev[12]\s+)?pre-shared-key(?:\s+(?:local|remote|both))?(?:\s+(?:hex|ascii|\d+))?\s+)(\S+)",
+                re.IGNORECASE,
+            ),
+            "PSK_KEY",
+        ),
         (re.compile(r"(crypto\s+isakmp\s+key\s+)(\S+)", re.IGNORECASE), "ISAKMP_KEY"),
+        (re.compile(r"(neighbor\s+\S+\s+password(?:\s+[07])?\s+)(\S+)", re.IGNORECASE), "BGP_PASSWORD"),
+        (re.compile(r"(ip\s+ospf\s+message-digest-key\s+\d+\s+md5(?:\s+[07])?\s+)(\S+)", re.IGNORECASE), "OSPF_KEY"),
+        (re.compile(r"(standby\s+\d+\s+authentication\s+md5\s+key-string(?:\s+[07])?\s+)(\S+)", re.IGNORECASE), "HSRP_KEY"),
     )
+
+    _LINE_BLOCK_RE = re.compile(r"^line\s+(?:vty|con|aux)\b", re.IGNORECASE)
+    _AAA_SERVER_BLOCK_RE = re.compile(r"^(?:tacacs|radius)\s+server\b", re.IGNORECASE)
+    _LINE_PASSWORD_RE = re.compile(r"(^\s+password(?:\s+[07])?\s+)(\S+)", re.IGNORECASE)
+    _AAA_SERVER_KEY_RE = re.compile(r"(^\s+key(?:\s+[07])?\s+)(\S+)", re.IGNORECASE)
 
     def __init__(self) -> None:
         self._reset_pools()
@@ -240,6 +267,28 @@ class ConfigSanitizer:
 
         secret_counter = 1
         sanitized_lines: List[str] = []
+        in_line_block = False
+        in_aaa_server_block = False
+
+        def _redact_match(line_text: str, pat: re.Pattern, sec_type: str) -> str:
+            nonlocal secret_counter
+            match = pat.search(line_text)
+            if not match:
+                return line_text
+            prefix, secret_val = match.group(1), match.group(2)
+            # Evitar re-enmascarar tokens ya redactados
+            if secret_val.startswith("<REDACTED_"):
+                return line_text
+            effective_type = (
+                "SNMP_DEFAULT_COMMUNITY"
+                if sec_type in {"SNMP_COMMUNITY", "SNMP_HOST_COMMUNITY"}
+                and secret_val.lower() in {"public", "private"}
+                else sec_type
+            )
+            redacted_token = f"<REDACTED_{effective_type}_{secret_counter}>"
+            secret_counter += 1
+            secret_mappings[redacted_token] = secret_val
+            return pat.sub(lambda _m, p=prefix, t=redacted_token: f"{p}{t}", line_text, count=1)
 
         def _replace_ip(match: re.Match) -> str:
             ip_candidate = match.group(0)
@@ -265,23 +314,26 @@ class ConfigSanitizer:
 
         for line in raw_config.splitlines():
             current_line = line
+            stripped = current_line.strip()
 
-            # 1. Pre-filtro rápido de secretos (evita correr 8 regex en 30k líneas ACL)
+            if not stripped or stripped.startswith("!"):
+                if stripped.startswith("!"):
+                    in_line_block = False
+                    in_aaa_server_block = False
+            elif not current_line[0].isspace():
+                in_line_block = bool(self._LINE_BLOCK_RE.match(stripped))
+                in_aaa_server_block = bool(self._AAA_SERVER_BLOCK_RE.match(stripped))
+
+            # 1. Pre-filtro rápido de secretos (evita correr regex en 30k líneas ACL)
             lower = current_line.lower()
             if any(k in lower for k in self._SECRET_KEYWORDS):
+                if in_line_block and "password" in lower:
+                    current_line = _redact_match(current_line, self._LINE_PASSWORD_RE, "LINE_PASSWORD")
+                elif in_aaa_server_block and "key" in lower:
+                    current_line = _redact_match(current_line, self._AAA_SERVER_KEY_RE, "AAA_SERVER_KEY")
                 for pattern, sec_type in self.SECRET_PATTERNS:
-                    match = pattern.search(current_line)
-                    if match:
-                        prefix, secret_val = match.group(1), match.group(2)
-                        effective_type = (
-                            "SNMP_DEFAULT_COMMUNITY"
-                            if sec_type == "SNMP_COMMUNITY" and secret_val.lower() in {"public", "private"}
-                            else sec_type
-                        )
-                        redacted_token = f"<REDACTED_{effective_type}_{secret_counter}>"
-                        secret_counter += 1
-                        secret_mappings[redacted_token] = secret_val
-                        current_line = pattern.sub(lambda _m, p=prefix, t=redacted_token: f"{p}{t}", current_line)
+                    if pattern.search(current_line):
+                        current_line = _redact_match(current_line, pattern, sec_type)
 
             # 2. Enmascaramiento de IPs en una sola pasada O(longitud_línea)
             if "." in current_line:
@@ -488,6 +540,33 @@ class ConfigSanitizer:
             "reemplazos": replacements,
             "diff": diff,
         }
+
+    @staticmethod
+    def add_network_mappings(topology: Any, lookup_map: Dict[str, Any]) -> None:
+        """
+        Deriva mapeos de direcciones de red públicas y privadas (incluyendo prefijos no-/24
+        como 10.20.1.1/22 -> 10.20.0.0) a partir de las IPs de interfaz enmascaradas.
+        """
+        ip_mappings: Dict[str, str] = lookup_map.get("ip_mappings", {})
+        priv_mappings: Dict[str, str] = lookup_map.get("private_ip_mappings", {})
+        rev_all = {real: synth for synth, real in ip_mappings.items()}
+        rev_all.update({real: synth for synth, real in priv_mappings.items()})
+
+        nets: Dict[str, str] = dict(lookup_map.get("net_mappings", {}))
+        for iface in getattr(topology, "interfaces", {}).values():
+            real = getattr(iface, "ip_address", None) or ""
+            mask = getattr(iface, "mascara", None)
+            synth = rev_all.get(real)
+            if not synth or not mask:
+                continue
+            try:
+                s_net = str(ipaddress.ip_network(f"{synth}/{mask}", strict=False).network_address)
+                r_net = str(ipaddress.ip_network(f"{real}/{mask}", strict=False).network_address)
+            except ValueError:
+                continue
+            if s_net not in ip_mappings and s_net not in priv_mappings:
+                nets[s_net] = r_net
+        lookup_map["net_mappings"] = nets
 
     @staticmethod
     def save_lookup_map(lookup_map: Dict[str, Any], filepath: Path) -> None:

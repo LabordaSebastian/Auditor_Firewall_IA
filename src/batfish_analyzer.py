@@ -1,5 +1,6 @@
 import shutil
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -29,19 +30,30 @@ class BatfishAnalyzer:
         ("SMTP", "TCP", "25"),
         ("HTTP", "TCP", "80"),
         ("POP3", "TCP", "110"),
+        ("RPCbind", "TCP", "111"),
+        ("MSRPC", "TCP", "135"),
+        ("NetBIOS-SSN", "TCP", "139"),
         ("IMAP", "TCP", "143"),
         ("LDAP", "TCP", "389"),
         ("SMB", "TCP", "445"),
+        ("r-services/rsh", "TCP", "514"),
         ("MSSQL", "TCP", "1433"),
         ("Oracle", "TCP", "1521"),
+        ("NFS", "TCP", "2049"),
         ("Docker API", "TCP", "2375"),
         ("MySQL", "TCP", "3306"),
         ("RDP", "TCP", "3389"),
+        ("Cisco Smart Install", "TCP", "4786"),
+        ("SIP", "TCP", "5060"),
         ("PostgreSQL", "TCP", "5432"),
         ("VNC", "TCP", "5900"),
+        ("WinRM-HTTP", "TCP", "5985"),
+        ("WinRM-HTTPS", "TCP", "5986"),
         ("Redis", "TCP", "6379"),
+        ("Kubernetes API", "TCP", "6443"),
         ("HTTP-Alt", "TCP", "8080"),
         ("Elasticsearch", "TCP", "9200"),
+        ("Memcached", "TCP", "11211"),
         ("MongoDB", "TCP", "27017"),
         # UDP críticos
         ("DNS", "UDP", "53"),
@@ -49,15 +61,18 @@ class BatfishAnalyzer:
         ("NTP", "UDP", "123"),
         ("NetBIOS-NS", "UDP", "137"),
         ("NetBIOS-DGM", "UDP", "138"),
-        ("NetBIOS-SSN", "UDP", "139"),
         ("SNMP", "UDP", "161"),
         ("SNMP-Trap", "UDP", "162"),
+        ("SSDP", "UDP", "1900"),
+        ("Memcached-UDP", "UDP", "11211"),
     ]
 
     def __init__(self, host: str = BATFISH_HOST, port: int = BATFISH_PORT):
         self.host = host
         self.port = port
         self.session: Optional[Session] = None
+        self.last_syntax_issues: List[Dict[str, Any]] = []
+        self.last_warnings: List[str] = []
 
     def connect(self) -> None:
         """Establece conexión con el coordinador de Batfish."""
@@ -104,17 +119,26 @@ class BatfishAnalyzer:
             blocking_lines = row.get("Blocking_Lines", [])
 
             tipo = "SHADOWED"
-            if "REDUNDANT" in reasons.upper() or (diff_action is False and action.upper() == "PERMIT"):
-                tipo = "REDUNDANT"
-
             blocking_desc = ""
             linea_bloqueadora = None
             if blocking_lines and len(blocking_lines) > 0:
                 linea_bloqueadora = str(blocking_lines[0])
                 blocking_desc = f" Bloqueada por regla superior: {linea_bloqueadora}."
 
-            if action.lower() == "deny" and (tipo == "SHADOWED" or diff_action is True):
+            reason_upper = reasons.upper()
+            if "INDEPENDENTLY_UNMATCHABLE" in reason_upper and not linea_bloqueadora:
+                tipo = "UNREACHABLE"
+                descripcion = (
+                    f"Verificado por Batfish: Línea inalcanzable por condición imposible / objeto vacío en {filter_name}."
+                )
+            elif diff_action is False or "REDUNDANT" in reason_upper:
+                tipo = "REDUNDANT"
+                descripcion = f"Verificado por Batfish: Regla redundant en {filter_name}.{blocking_desc}"
+            elif action.lower() == "deny" and (diff_action is True or (linea_bloqueadora and tipo == "SHADOWED")):
                 tipo = "CRITICAL_SHADOWING"
+                descripcion = f"Verificado por Batfish: Regla critical_shadowing en {filter_name}.{blocking_desc}"
+            else:
+                descripcion = f"Verificado por Batfish: Regla {tipo.lower()} en {filter_name}.{blocking_desc}"
 
             findings.append(
                 HallazgoMatematico(
@@ -124,7 +148,7 @@ class BatfishAnalyzer:
                     indice_linea=line_index,
                     linea_bloqueadora=linea_bloqueadora,
                     indice_bloqueadora=None,
-                    descripcion=f"Verificado por Batfish: Regla {tipo.lower()} en {filter_name}.{blocking_desc}",
+                    descripcion=descripcion,
                 )
             )
         return findings
@@ -160,8 +184,11 @@ class BatfishAnalyzer:
                         headers=HeaderConstraints(**batch_kwargs),
                         action="permit",
                     ).answer(snapshot=snap_name).frame()
-                except Exception:
+                except Exception as exc:
                     batch_df = None
+                    warn_msg = f"Batfish searchFilters falló en ACL '{acl}' ({proto}): {type(exc).__name__}"
+                    if warn_msg not in self.last_warnings:
+                        self.last_warnings.append(warn_msg)
 
                 # Si la consulta agrupada confirmó ausencia total de coincidencias, saltamos todo el protocolo
                 if batch_df is not None and batch_df.empty:
@@ -177,7 +204,10 @@ class BatfishAnalyzer:
                             headers=HeaderConstraints(**hdr_kwargs),
                             action="permit",
                         ).answer(snapshot=snap_name).frame()
-                    except Exception:
+                    except Exception as exc:
+                        warn_msg = f"Batfish searchFilters falló en ACL '{acl}' ({proto}/{port}): {type(exc).__name__}"
+                        if warn_msg not in self.last_warnings:
+                            self.last_warnings.append(warn_msg)
                         continue
                     for _, row in df.iterrows():
                         trace_txt = str(row.get("Trace", ""))
@@ -214,9 +244,26 @@ class BatfishAnalyzer:
         if not self.session:
             self.connect()
 
-        snap_name = f"snap_{Path(config_filename).stem}"
+        self.last_syntax_issues = []
+        self.last_warnings = []
+        snap_name = f"snap_{Path(config_filename).stem}_{uuid.uuid4().hex[:8]}"
         try:
             self._load_snapshot(config_text, config_filename, snap_name, network_name)
+            syntax_issues = self._extract_init_issues(snap_name)
+            if syntax_issues:
+                self.last_syntax_issues = syntax_issues
+                lines_preview = sorted({ln for iss in syntax_issues for ln in iss.get("lineas", [])})
+                lines_txt = (
+                    f" (líneas {', '.join(str(n) for n in lines_preview[:8])}"
+                    + ("..." if len(lines_preview) > 8 else "")
+                    + ")"
+                    if lines_preview
+                    else ""
+                )
+                self.last_warnings.append(
+                    f"Batfish reportó {len(syntax_issues)} problema(s) de sintaxis/parseo{lines_txt}: "
+                    "la verificación formal podría tener cobertura parcial."
+                )
             math_findings = self._extract_reachability_findings(snap_name)
             exposed_ports = self._extract_exposed_ports(snap_name, wan_acls or [])
             return math_findings, exposed_ports
@@ -240,19 +287,9 @@ class BatfishAnalyzer:
         )
         return findings
 
-    def check_syntax(
-        self,
-        config_text: str,
-        filename: str,
-        network_name: str = "cisco_auditor_web",
-    ) -> List[Dict[str, Any]]:
-        """
-        Control de calidad de sintaxis: bf.q.initIssues() lista líneas no reconocidas, comandos
-        no soportados y problemas de conversión que Batfish detectó al parsear la configuración.
-        """
-        snap = "snap_syntax"
-        self._load_snapshot(config_text, filename, snap, network_name)
-        df = self.session.q.initIssues().answer(snapshot=snap).frame()
+    def _extract_init_issues(self, snap_name: str) -> List[Dict[str, Any]]:
+        """Extrae problemas de sintaxis/parseo (initIssues) sobre un snapshot ya cargado."""
+        df = self.session.q.initIssues().answer(snapshot=snap_name).frame()
         issues: List[Dict[str, Any]] = []
         for _, row in df.iterrows():
             lineas: List[int] = []
@@ -268,3 +305,17 @@ class BatfishAnalyzer:
                 "lineas": sorted(set(lineas)),
             })
         return issues
+
+    def check_syntax(
+        self,
+        config_text: str,
+        filename: str,
+        network_name: str = "cisco_auditor_web",
+    ) -> List[Dict[str, Any]]:
+        """
+        Control de calidad de sintaxis: bf.q.initIssues() lista líneas no reconocidas, comandos
+        no soportados y problemas de conversión que Batfish detectó al parsear la configuración.
+        """
+        snap = f"snap_syntax_{uuid.uuid4().hex[:8]}"
+        self._load_snapshot(config_text, filename, snap, network_name)
+        return self._extract_init_issues(snap)

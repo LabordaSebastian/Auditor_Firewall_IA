@@ -2,14 +2,14 @@ import ipaddress
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from src.models import ContextoInterfaz, ContextoTopologia, ReglaACL
+from src.models import BloqueVTY, ContextoInterfaz, ContextoTopologia, ReglaACL
 
 TRUST = {"WAN": 0, "DMZ": 1, "LAN": 2, "GESTION": 3}
 
 _ZONE_KEYWORDS = (
     ("GESTION", ("mgmt", "management", "gesti", "oob")),
     ("DMZ", ("dmz",)),
-    ("WAN", ("wan", "internet", "outside", "isp", "fibra")),
+    ("WAN", ("wan", "internet", "outside", "isp", "fibra", "uplink", "extern", "edge", "borde", "enlace", "inet")),
     ("LAN", ("lan", "inside", "interna", "usuarios", "corp")),
 )
 
@@ -22,8 +22,8 @@ _SYNTH_PUBLIC_NETS = (
 _SYNTH_PRIVATE_NET = ipaddress.IPv4Network("100.64.0.0/10")
 
 
-def classify_zone(iface: ContextoInterfaz) -> str:
-    """Deduce la zona de seguridad por descripción/nameif, security-level o tipo de IP."""
+def classify_zone(iface: ContextoInterfaz, is_default_route: bool = False) -> str:
+    """Deduce la zona de seguridad por descripción/nameif, security-level, ruta por defecto o tipo de IP."""
     text = (iface.descripcion or "").lower()
     for zone, words in _ZONE_KEYWORDS:
         if any(w in text for w in words):
@@ -32,6 +32,8 @@ def classify_zone(iface: ContextoInterfaz) -> str:
         if iface.security_level == 0:
             return "WAN"
         return "LAN" if iface.security_level >= 100 else "DMZ"
+    if is_default_route:
+        return "WAN"
     if iface.ip_address:
         try:
             ip = ipaddress.IPv4Address(iface.ip_address)
@@ -59,11 +61,12 @@ def build_zones(topology: ContextoTopologia) -> List[Dict[str, Any]]:
     """Zonas con interfaz + subred (una por interfaz con IP)."""
     zones: List[Dict[str, Any]] = []
     used: Dict[str, int] = {}
+    default_route_ifs = set(topology.interfaces_ruta_default)
     for name, iface in topology.interfaces.items():
         subnet = interface_subnet(iface)
         if not subnet:
             continue
-        zone = classify_zone(iface)
+        zone = classify_zone(iface, is_default_route=(name in default_route_ifs))
         used[zone] = used.get(zone, 0) + 1
         label = zone if used[zone] == 1 else f"{zone}-{used[zone]}"
         zones.append({
@@ -109,8 +112,19 @@ class CiscoTopologyExtractor:
     _NUM_ACL_DECL_RE = re.compile(r"^access-list\s+(\d+)\b", re.IGNORECASE)
     _ASA_ACL_DECL_RE = re.compile(r"^access-list\s+(\S+)", re.IGNORECASE)
     _VTY_LINE_RE = re.compile(r"^line\s+vty\b", re.IGNORECASE)
-    _ACCESS_CLASS_RE = re.compile(r"^access-class\s+(\S+)", re.IGNORECASE)
+    _ACCESS_CLASS_RE = re.compile(r"^access-class\s+(\S+)(?:\s+(in|out))?\b", re.IGNORECASE)
+    _HTTP_ACCESS_CLASS_RE = re.compile(r"^ip\s+http\s+access-class\s+(\S+)\b", re.IGNORECASE)
+    _SNMP_ACL_RE = re.compile(
+        r"^snmp-server\s+community\s+\S+(?:\s+view\s+\S+)?(?:\s+(?:RO|RW))\s+(\S+)\b", re.IGNORECASE
+    )
     _TRANSPORT_INPUT_RE = re.compile(r"^transport\s+input\s+(.*)", re.IGNORECASE)
+    _EXEC_TIMEOUT_RE = re.compile(r"^exec-timeout\s+(\d+)(?:\s+(\d+))?", re.IGNORECASE)
+    _ASA_NAMED_ACL_RE = re.compile(
+        r"^access-list\s+(?!\d+\b)\S+\s+(?:line\s+\d+\s+)?(?:extended|standard|remark)\b", re.IGNORECASE
+    )
+    _ASA_AG_IFACE_RE = re.compile(r"^access-group\s+\S+\s+(?:in|out)\s+interface\b", re.IGNORECASE)
+    _IOS_DEFAULT_ROUTE_RE = re.compile(r"^ip\s+route\s+0\.0\.0\.0\s+0\.0\.0\.0\s+(\S+)", re.IGNORECASE)
+    _ASA_DEFAULT_ROUTE_RE = re.compile(r"^route\s+(\S+)\s+0\.0\.0\.0\s+0\.0\.0\.0\b", re.IGNORECASE)
     _BLOCK_EXIT_RE = re.compile(r"^(?:interface|line|router|snmp-server|end)\b", re.IGNORECASE)
 
     # Detección de configuración completa vs fragmento parcial de ACLs
@@ -217,6 +231,7 @@ class CiscoTopologyExtractor:
 
     def detect_dialect(self) -> str:
         """Determina si la configuración corresponde a Cisco ASA o Cisco IOS/IOS-XE."""
+        has_ios_named_acl = any(self._IOS_ACL_DECL_RE.match(l) for l in self.lines)
         for line in self.lines[:50]:
             lower = line.lower()
             if "asa version" in lower or ": saved" in lower or "nameif" in lower:
@@ -224,6 +239,10 @@ class CiscoTopologyExtractor:
             if "ios" in lower or "version 15" in lower or "version 16" in lower or "version 17" in lower:
                 return "Cisco IOS / IOS-XE"
         if any("security-level" in l or "nameif" in l for l in self.lines):
+            return "Cisco ASA"
+        if not has_ios_named_acl and any(
+            self._ASA_AG_IFACE_RE.match(l) or self._ASA_NAMED_ACL_RE.match(l) for l in self.lines
+        ):
             return "Cisco ASA"
         return "Cisco IOS / IOS-XE"
 
@@ -346,6 +365,14 @@ class CiscoTopologyExtractor:
                 m_vty = self._ACCESS_CLASS_RE.match(line)
                 if m_vty:
                     active_acls.add(m_vty.group(1))
+                    continue
+                m_http = self._HTTP_ACCESS_CLASS_RE.match(line)
+                if m_http:
+                    active_acls.add(m_http.group(1))
+                    continue
+                m_snmp = self._SNMP_ACL_RE.match(line)
+                if m_snmp:
+                    active_acls.add(m_snmp.group(1))
 
             for iface in interfaces.values():
                 if iface.acl_in:
@@ -506,33 +533,135 @@ class CiscoTopologyExtractor:
 
         return zombies, total_with_hits
 
-    def extract_vty_security(self) -> Tuple[Optional[str], Optional[str]]:
-        """Extrae la configuración de seguridad en líneas VTY en O(N)."""
-        vty_access_class: Optional[str] = None
-        transport_input: Optional[str] = None
-        in_vty = False
+    def extract_default_route_interfaces(
+        self, interfaces: Dict[str, ContextoInterfaz], dialect: str
+    ) -> List[str]:
+        """Identifica interfaces que poseen la ruta por defecto (0.0.0.0/0)."""
+        found: List[str] = []
+        seen: Set[str] = set()
+        if not interfaces:
+            return found
+
+        if dialect == "Cisco ASA":
+            for line in self.lines:
+                m_asa = self._ASA_DEFAULT_ROUTE_RE.match(line)
+                if not m_asa:
+                    continue
+                target_nameif = m_asa.group(1).lower()
+                for if_name, iface in interfaces.items():
+                    desc_low = (iface.descripcion or "").lower()
+                    if if_name.lower() == target_nameif or desc_low.endswith(f" {target_nameif}"):
+                        if if_name not in seen:
+                            seen.add(if_name)
+                            found.append(if_name)
+            return found
+
+        # Cisco IOS / IOS-XE: por nombre de interfaz o por next-hop perteneciente a la subred de una interfaz
+        iface_nets: List[Tuple[str, ipaddress.IPv4Network]] = []
+        iface_by_lower: Dict[str, str] = {}
+        for if_name, iface in interfaces.items():
+            iface_by_lower[if_name.lower()] = if_name
+            if iface.ip_address and iface.mascara:
+                try:
+                    net = ipaddress.ip_interface(f"{iface.ip_address}/{iface.mascara}").network
+                    iface_nets.append((if_name, net))
+                except ValueError:
+                    pass
+
+        for line in self.lines:
+            m_ios = self._IOS_DEFAULT_ROUTE_RE.match(line)
+            if not m_ios:
+                continue
+            target = m_ios.group(1)
+            t_low = target.lower()
+            if t_low in iface_by_lower:
+                matched_name = iface_by_lower[t_low]
+                if matched_name not in seen:
+                    seen.add(matched_name)
+                    found.append(matched_name)
+                continue
+            try:
+                nh_ip = ipaddress.IPv4Address(target)
+            except ValueError:
+                continue
+            for if_name, net in iface_nets:
+                if nh_ip in net and if_name not in seen:
+                    seen.add(if_name)
+                    found.append(if_name)
+                    break
+        return found
+
+    def extract_vty_blocks(self) -> List[BloqueVTY]:
+        """Extrae cada bloque `line vty` de forma independiente para evitar sobrescrituras."""
+        blocks: List[BloqueVTY] = []
+        current: Optional[BloqueVTY] = None
 
         for raw_line in self.raw_lines:
             stripped = raw_line.strip()
             if not stripped or stripped.startswith("!"):
                 if stripped.startswith("!"):
-                    in_vty = False
+                    current = None
                 continue
 
             if not raw_line[0].isspace():
-                in_vty = bool(self._VTY_LINE_RE.match(stripped))
+                if self._VTY_LINE_RE.match(stripped):
+                    current = BloqueVTY(linea=stripped)
+                    blocks.append(current)
+                else:
+                    current = None
                 continue
 
-            if not in_vty:
+            if current is None:
                 continue
 
             m_ac = self._ACCESS_CLASS_RE.match(stripped)
             if m_ac:
-                vty_access_class = m_ac.group(1)
+                acl_name = m_ac.group(1)
+                direction = (m_ac.group(2) or "in").lower()
+                if direction == "out":
+                    current.access_class_out = acl_name
+                else:
+                    current.access_class_in = acl_name
                 continue
+
             m_ti = self._TRANSPORT_INPUT_RE.match(stripped)
             if m_ti:
-                transport_input = m_ti.group(1)
+                current.transport_input = m_ti.group(1).strip()
+                continue
+
+            m_to = self._EXEC_TIMEOUT_RE.match(stripped)
+            if m_to:
+                mins = int(m_to.group(1))
+                secs = int(m_to.group(2) or 0)
+                current.exec_timeout_segundos = mins * 60 + secs
+
+        return blocks
+
+    def extract_vty_security(self) -> Tuple[Optional[str], Optional[str]]:
+        """Resumen retrocompatible de seguridad VTY derivado de todos los bloques VTY."""
+        blocks = self.extract_vty_blocks()
+        if not blocks:
+            return None, None
+
+        active_blocks = [
+            b for b in blocks if (b.transport_input or "").strip().lower() != "none"
+        ]
+        if not active_blocks:
+            return blocks[0].access_class_in, "none"
+
+        if all(b.access_class_in for b in active_blocks):
+            vty_access_class: Optional[str] = active_blocks[0].access_class_in
+        else:
+            vty_access_class = None
+
+        transport_input: Optional[str] = None
+        for b in active_blocks:
+            ti = (b.transport_input or "").lower()
+            if "telnet" in ti or "all" in ti:
+                transport_input = b.transport_input
+                break
+        if transport_input is None:
+            transport_input = next((b.transport_input for b in active_blocks if b.transport_input), None)
 
         return vty_access_class, transport_input
 
@@ -542,8 +671,10 @@ class CiscoTopologyExtractor:
         is_full = self.detect_is_full_config()
         hostname = self.extract_hostname()
         interfaces = self.extract_interfaces(dialect)
+        default_route_ifs = self.extract_default_route_interfaces(interfaces, dialect)
         active_acls, orphan_acls = self.extract_acls_and_orphans(interfaces, dialect)
         zombies, total_hits = self.extract_zombie_rules(dialect)
+        vty_blocks = self.extract_vty_blocks()
         vty_ac, vty_ti = self.extract_vty_security()
 
         return ContextoTopologia(
@@ -557,5 +688,7 @@ class CiscoTopologyExtractor:
             total_reglas_con_hitcnt=total_hits,
             vty_access_class=vty_ac,
             vty_transport_input=vty_ti,
+            vty_bloques=vty_blocks,
+            interfaces_ruta_default=default_route_ifs,
             total_lineas_config=len(self.lines),
         )

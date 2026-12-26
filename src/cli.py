@@ -168,6 +168,8 @@ def audit(
 
         t2 = progress.add_task("[cyan]2/4 · Extrayendo topología y contexto...", total=None)
         topology = CiscoTopologyExtractor(normalized).extract_topology()
+        if sanitize:
+            ConfigSanitizer.add_network_mappings(topology, lookup_map)
         zones = build_zones(topology)
         wan_acls = [
             topology.interfaces[z["interfaz"]].acl_in
@@ -209,7 +211,16 @@ def audit(
             )
             raise typer.Exit(code=1)
 
-        report = DeterministicFirewallAdvisor().analyze(normalized, topology, math_findings, exposed_ports)
+        report = DeterministicFirewallAdvisor().analyze(
+            normalized,
+            topology,
+            math_findings,
+            exposed_ports,
+            coverage_warnings=bf.last_warnings,
+        )
+        if bf.last_warnings:
+            for warn in bf.last_warnings:
+                console.print(f"[yellow]⚠️ {warn}[/yellow]")
 
         ai_warning: Optional[str] = None
         if use_ai:

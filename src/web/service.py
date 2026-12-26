@@ -1,5 +1,4 @@
 """Servicio de orquestación del dashboard web simplificado (2 pestañas + Pre-Flight)."""
-import ipaddress
 import re
 import threading
 import uuid
@@ -82,25 +81,8 @@ def _select_wan_acls(topology: ContextoTopologia) -> List[str]:
 
 
 def _add_network_mappings(topology: ContextoTopologia, lookup_map: Dict[str, Any]) -> None:
-    """
-    Deriva mapeos de direcciones de red públicas (p. ej. 192.0.2.8 -> 200.45.112.16)
-    a partir de las IPs de interfaz enmascaradas.
-    """
-    rev_pub = {real: synth for synth, real in lookup_map.get("ip_mappings", {}).items()}
-    nets: Dict[str, str] = {}
-    for iface in topology.interfaces.values():
-        real = iface.ip_address or ""
-        synth = rev_pub.get(real)
-        if not synth or not iface.mascara:
-            continue
-        try:
-            s_net = ipaddress.ip_network(f"{synth}/{iface.mascara}", strict=False).network_address
-            r_net = ipaddress.ip_network(f"{real}/{iface.mascara}", strict=False).network_address
-        except ValueError:
-            continue
-        if str(s_net) not in lookup_map.get("ip_mappings", {}):
-            nets[str(s_net)] = str(r_net)
-    lookup_map["net_mappings"] = nets
+    """Wrapper retrocompatible que delega en `ConfigSanitizer.add_network_mappings`."""
+    ConfigSanitizer.add_network_mappings(topology, lookup_map)
 
 
 class AuditService:
@@ -245,15 +227,22 @@ class AuditService:
 
         # Batfish y el motor determinístico se ejecutan 100 % en local para precisión exacta de máscaras
         topology = CiscoTopologyExtractor(normalized).extract_topology()
-        _add_network_mappings(topology, lookup_map)
+        ConfigSanitizer.add_network_mappings(topology, lookup_map)
         wan_acls = _select_wan_acls(topology)
 
         with self._bf_lock:
-            math_findings, exposed_ports = self._analyzer().analyze_snapshot_full(
+            analyzer = self._analyzer()
+            math_findings, exposed_ports = analyzer.analyze_snapshot_full(
                 normalized, config_filename=filename, wan_acls=wan_acls
             )
 
-        report = DeterministicFirewallAdvisor().analyze(normalized, topology, math_findings, exposed_ports)
+        report = DeterministicFirewallAdvisor().analyze(
+            normalized,
+            topology,
+            math_findings,
+            exposed_ports,
+            coverage_warnings=analyzer.last_warnings,
+        )
 
         ai_error: Optional[str] = None
         if use_ai:
@@ -366,6 +355,7 @@ class AuditService:
             "matematicos": [m.model_dump() for m in s.math_findings],
             "exposiciones_puertos": [e.model_dump() for e in s.exposed_ports],
             "zombis": [z.model_dump() for z in s.topology.reglas_zombi],
+            "advertencias_cobertura": rep.resumen.advertencias_cobertura,
             "topologia": s.topology.model_dump(mode="json"),
             "acls": sorted(set(s.topology.acls_activas) | set(s.topology.acls_huerfanas)),
             "prioridades": rank_findings(rep),
