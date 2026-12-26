@@ -1,31 +1,26 @@
-# Antipatrones Comunes en ACLs Cisco (IOS, IOS-XE y ASA)
+# Antipatrones Comunes en Firewalls Cisco (IOS, IOS-XE y ASA)
 
-Este documento detalla malas prácticas y vectores de riesgo típicos detectados en auditorías de firewalls Cisco.
+## 1. Puertos Críticos Expuestos en Perímetro (WAN)
 
-## 1. Puertos Críticos Inseguros Expuestos
-
-| Protocolo | Puerto / Transporte | Riesgo Asociado |
+| Categoría | Protocolo / Puerto | Riesgo Principal |
 | :--- | :--- | :--- |
-| **Telnet** | TCP 23 | Transmisión de credenciales en texto plano. Vulnerable a sniffing y MITM. |
-| **HTTP** | TCP 80 (Gestión) | Autenticación web sin cifrado. Exposición de paneles de administración. |
-| **FTP** | TCP 21 | Autenticación en texto plano, puertos dinámicos de datos. |
-| **SNMP** | UDP 161 / 162 | Versiones v1 y v2c transmiten comunidades en claro (`public`, `private`). |
-| **SMB / NetBIOS**| TCP 445, 139 | Vector crítico de ransomware (WannaCry, EternalBlue). No debe salir ni entrar a WAN. |
-| **RDP** | TCP 3389 | Ataques continuos de fuerza bruta y explotación de vulnerabilidades RCE. |
+| **Gestión en claro / remota** | Telnet (TCP 23), SSH (TCP 22), RDP (TCP 3389), VNC (TCP 5900), HTTP (TCP 80), Docker API (TCP 2375) | Robo de credenciales, fuerza bruta, RCE o toma total de host/contenedor. |
+| **Archivos y compartición** | FTP (TCP 21), TFTP (UDP 69), NetBIOS (UDP 137–139), SMB (TCP 445) | Propagación de ransomware (EternalBlue) y fuga de archivos sin cifrado. |
+| **Bases de datos / Cachés** | MSSQL (1433), Oracle (1521), MySQL (3306), PostgreSQL (5432), Redis (6379), Elasticsearch (9200), MongoDB (27017) | Exfiltración directa, secuestro de datos o cifrado de bases. |
+| **Directorio y Correo** | SMTP (25), POP3 (110), IMAP (143), LDAP (389) | Credenciales en claro, open relay o enumeración de usuarios. |
+| **Amplificación / Gestión UDP** | DNS (53), NTP (123), SNMP (161/162) | Ataques de amplificación DDoS y divulgación de topología. |
 
-## 2. Máscaras Wildcard Invertidas Excesivamente Amplias
+## 2. Wildcards / Máscaras Amplias y Rangos Masivos
+* `0.0.0.0` = host exacto; `0.0.0.255` = `/24`.
+* `0.0.255.255` (`/16`) y `0.255.255.255` (`/8`): riesgo ALTO/MEDIA al autorizar miles o millones de hosts.
+* `range 1 65535` o `gt 1023` en WAN: anula el filtrado granular de puertos.
 
-En Cisco IOS, la máscara wildcard es el complemento binario de la máscara de subred:
-* `0.0.0.0` = Host exacto (`host X.X.X.X`).
-* `0.0.0.255` = Subred `/24` (256 hosts).
-* `0.0.255.255` = Subred `/16` (65.536 hosts) -> **Riesgo ALTO si se apunta a servicios críticos**.
-* `0.255.255.255` = Subred `/8` (16.777.216 hosts) -> **Riesgo CRÍTICO si está en interfaces internas sin segmentación**.
+## 3. Reglas Zombi, Temporales y Shadowing
+* Reglas con `hitcnt=0` / `(0 matches)`: candidatas seguras a cuarentena y limpieza TCAM.
+* Comentarios `remark` con tickets o fechas vencidas: deuda de permisos olvidados.
+* Critical Shadowing (`permit` amplio sobre `deny` específico): anula silenciosamente el control de bloqueo.
 
-## 3. Peculiaridades de Cisco ASA 8.3+ y NAT
-
-1. **Orden de Evaluación ACL vs NAT:**
-   * En versiones ASA 8.3 en adelante, cuando el tráfico ingresa desde una interfaz de menor seguridad hacia una de mayor seguridad (ej. `outside` a `inside`), **la ACL debe hacer referencia a la IP privada real del servidor interno (pre-NAT)**, NO a la IP pública mapeada.
-   * Regla de oro: Si la ACL usa la IP pública WAN como destino en tráfico entrante en ASA >= 8.3, el firewall descartará los paquetes porque la traducción NAT aún no ha ocurrido al evaluar el filtro de entrada.
-2. **Grupos de Objetos (`object-group`):**
-   * Objetos anidados sin documentar o con cientos de miembros oscurecen qué flujos están realmente autorizados.
-   * La verificación formal de Batfish descompone y aplana estos objetos en expresiones booleanas exactas.
+## 4. Peculiaridades de Cisco ASA 8.3+ y NAT
+* En ASA >= 8.3 las ACLs entrantes (`outside`) evalúan la **IP real pre-NAT** del servidor destino.
+* `same-security-traffic permit inter-interface` relaja el aislamiento entre zonas del mismo `security-level`.
+* La directiva `telnet/http/ssh 0.0.0.0 0.0.0.0 outside` expone el plano de gestión a todo Internet.

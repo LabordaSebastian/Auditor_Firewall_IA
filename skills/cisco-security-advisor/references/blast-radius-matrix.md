@@ -1,30 +1,28 @@
-# Matriz de Radio de Impacto Operativo (Blast Radius) y Estrategia de Decisión
+# Matriz de Priorización Basada en Riesgo (SSVC / NIST SP 800-41 / CIS) y Plan en 4 Fases
 
-Este documento establece la metodología para clasificar el impacto de los cambios propuestos y formular las dos alternativas de remediación (**Plan A** vs. **Plan B**).
+Este documento guía la priorización profesional **"Qué Atacar Primero"** y el **Plan de Remediación en 4 Fases con SLAs** para firewalls gestionados desde consola web/nube.
 
-## 1. Clasificación del Nivel de Impacto Operativo
+## 1. Criterio de Priorización Real (Más Allá de CVSS Base)
 
-| Nivel de Impacto | Criterio de Riesgo | Ejemplos Típicos | Recomendación de Aplicación |
+Para ordenar qué vulnerabilidades remediar primero se cruzan **4 ejes**:
+1. **Exposición Perimetral (WAN vs. Interna):** Un puerto crítico abierto a Internet (`0.0.0.0/0` o `any`) escala inmediatamente por encima de una falla interna equivalente.
+2. **Explotabilidad y Vector:** Protocolos sin cifrado o con explotación masiva (Telnet/23, SMB/445, RDP/3389, bases de datos 1433/3306/5432/27017, Docker/2375, Critical Shadowing `permit` sobre `deny`).
+3. **Radio de Impacto (*Blast Radius*):** Riesgo de interrumpir tráfico legítimo al corregir la política:
+   * **NULO:** Cambio 100 % seguro (regla shadowed/redundante, zombi `hitcnt=0`, ACL huérfana, servicios legados, Syslog/NTP/Banner).
+   * **BAJO:** Baja probabilidad de corte (cierre de Telnet/SMB en WAN, agregar logging final, retirar comunidad SNMP default).
+   * **MEDIO:** Requiere validar contadores/dependencias (reordenar Critical Shadowing, cerrar SSH/RDP a VPN, restringir VTY/ASDM, acotar wildcards).
+   * **ALTO:** Puede cortar tráfico productivo no documentado si no se audita antes (reemplazar `permit ip any any`, aplicar ACL nueva en interfaz WAN sin filtro).
+4. **Esfuerzo y *Quick Wins*:** Cuando dos hallazgos comparten severidad, se priorizan los de impacto **NULO/BAJO** (*Quick Wins*) para reducir riesgo de inmediato sin riesgo de corte.
+
+## 2. Plan de Remediación Profesional en 4 Fases (SLAs Corporativos)
+
+| Fase | Tier / SLA | Qué Incluye | Enfoque Operativo en Consola |
 | :--- | :--- | :--- | :--- |
-| **NULO** | Cambio 100% seguro. No afecta tráfico activo porque la regla es matemáticamente inalcanzable. | Reglas solapadas (*shadowed*), objetos huérfanos, eliminación de líneas duplicadas. | Puede aplicarse en horario de oficina sin ventana formal. |
-| **BAJO** | Agrega telemetría o trazabilidad sin bloquear paquetes existentes. | Agregar `log` al `deny` final, añadir `remark` descriptivos, habilitar SSH en VTY manteniendo acceso. | Ventana de bajo impacto. Monitoreo pasivo. |
-| **MEDIO** | Restringe subredes o puertos con baja probabilidad de tráfico legítimo, pero requiere verificación previa. | Cerrar puertos legacy (ej. Telnet/23 en VTY) donde ya existe SSH, restringir wildcards excesivas a `/24`. | Validar contadores `hitcnt` antes de aplicar. Ventana de mantenimiento estándar. |
-| **ALTO** | Bloqueo de flujos permisivos amplios que podrían transportar tráfico productivo no documentado. | Reemplazar `permit ip any any` por reglas específicas, cerrar puertos que registran hits recientes. | **Obligatorio Plan B (Transición)**. Nunca aplicar bloqueo directo sin periodo de observación. |
+| **Fase 1** | **P1 · 24 – 48 horas** (Emergencia) | Critical Shadowing en WAN, Telnet/SMB/BD/Docker expuestos a Internet, VTY/ASDM abierto a `0.0.0.0/0`, interfaz WAN sin ACL. | Contención inmediata o bloqueo temporal por origen mientras se valida dependencia VPN. |
+| **Fase 2** | **P2 · 7 – 14 días** (Corto Plazo) | SSH/RDP/FTP/SNMP/LDAP expuestos en WAN, `enable password`, contraseñas tipo 0/7, SSHv1, HTTP admin sin cifrar, SNMP default/RW, rangos amplios en WAN. | Restricción a orígenes autorizados / VPN, rotación de credenciales y cifrado de gestión. |
+| **Fase 3** | **P3 · 30 días** (Hardening Estructural) | `permit ip any any` interno, wildcards `/8`–`/16`, AAA centralizado, Syslog/SIEM remoto, `exec-timeout`, HTTPS admin sin ACL, `cdp`/`proxy-arp`/`redirects` en WAN. | Segmentación basada en logs reales, integración con SIEM/AAA y defensa en profundidad. |
+| **Fase 4** | **P4 · 60 días** (Higiene y Gobernanza) | Reglas zombi (`hitcnt=0`), ACLs huérfanas, reglas temporales vencidas, shadowing benigno/redundante, NTP, Banner legal, logging explícito final. | Cuarentena previa, limpieza de memoria TCAM y revisión periódica de excepciones con fecha de expiración. |
 
-## 2. Definición de Estrategias: Plan A vs. Plan B
-
-### Plan A: Hardening Estricto (Recomendado para Máxima Seguridad)
-* **Objetivo:** Eliminar de inmediato la brecha o vulnerabilidad.
-* **Acción:** `no <regla_vulnerable>` o reemplazo directo por `deny` / regla restringida.
-* **Cuándo usarlo:**
-  * Impacto NULO o BAJO.
-  * Vulnerabilidad CRÍTICA con exploit activo o puertos peligrosos expuestos a WAN (ej. Telnet o SMB).
-
-### Plan B: Transición Segura con Monitoreo (Para Administradores Cautelosos)
-* **Objetivo:** Eliminar el miedo a cortar servicios legítimos no documentados en empresas grandes.
-* **Metodología de 2 Fases:**
-  1. **Fase 1 (Observación):** En lugar de bloquear o borrar la regla amplia, se inserta una regla idéntica con el flag `log` (o se deja la regla permisiva pero antecedida por reglas específicas de auditoría) y se instruye al administrador a monitorear los logs del Syslog durante 7 a 14 días.
-  2. **Fase 2 (Cierre Definitivo):** Si durante ese periodo el Syslog no registra tráfico crítico o legítimo en esos puertos, se procede a ejecutar el script de bloqueo definitivo con total tranquilidad.
-* **Cuándo usarlo:**
-  * Siempre que el nivel de impacto sea MEDIO o ALTO.
-  * Cuando existan reglas con `remark` ambiguos ("regla temporal", "app legacy") y no se tenga inventario exacto.
+## 3. Controles Compensatorios y Verificación Post-Cambio
+* **Controles compensatorios temporales:** Cuando una regla P1/P2 no puede cerrarse de inmediato por una dependencia operativa, recomendar lista blanca estricta de IP origen, acceso únicamente por VPN con MFA, inspección/alertas en SIEM y fecha límite de excepción.
+* **Verificación post-cambio en consola:** Confirmar que el servicio legítimo sigue operando, comprobar contadores de hits en las nuevas reglas, validar alertas en SIEM/Syslog y volver a ejecutar la auditoría Batfish para certificar el cierre matemático.

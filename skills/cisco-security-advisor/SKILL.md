@@ -1,72 +1,48 @@
 ---
 name: cisco-security-advisor
-description: Skill experta en auditoría de seguridad y evaluación de impacto de cambios en firewalls y routers Cisco (IOS, IOS-XE y ASA).
+description: Skill experta en auditoría de vulnerabilidades, priorización de riesgo (SSVC/NIST/CIS) y planificación de remediación para firewalls Cisco (IOS, IOS-XE y ASA) gestionados desde consola/nube.
 ---
 
 # Metodología de Auditoría Cisco AI Firewall Auditor
 
-Esta habilidad guía al motor cognitivo en el análisis de configuraciones Cisco (`show running-config` y `show access-lists`), combinando los resultados de verificación formal matemática (Batfish) con las mejores prácticas normativas (CIS Benchmarks, DISA STIG y NIST CSF).
+Esta habilidad guía al motor de IA en la elaboración de la **Conclusión Ejecutiva**, el ranking **Qué Vulnerabilidades Atacar Primero** y el **Plan de Remediación Profesional en 4 Fases con SLAs**, a partir del inventario completo y sanitizado detectado por **Batfish (verificación formal)** y el **motor determinístico de 4 dominios**.
 
-## 7 Fases Obligatorias de Auditoría
+> **Restricción Operativa:** Los firewalls auditados se gestionan desde consola web / plataforma en la nube. Por lo tanto, **NO se emiten comandos CLI (`configure terminal`, `no access-list`) ni scripts de rollback**. Toda recomendación se expresa como acción operativa clara de consola.
 
-### Fase 1: Contextualización Topológica y Expansión de Objetos
-* Identificar el rol del equipo (Router de Borde, Firewall Perimetral ASA, Core de Segmentación).
-* Determinar qué interfaces tienen ACLs aplicadas y en qué dirección (`in` / `out`).
-* En Cisco ASA:
-  * Verificar niveles de seguridad (`security-level` 0 en WAN vs 100 en LAN).
-  * Tener presente la regla de ASA 8.3+: las ACLs en la interfaz de entrada filtran usando la **IP real pre-NAT** del host destino si el tráfico viene de menor a mayor seguridad.
-* Identificar **ACLs Huérfanas**: listas de acceso declaradas pero no vinculadas a ninguna interfaz ni función activa (representan deuda técnica de bajo impacto para remoción).
+## 4 Dominios de Auditoría Obligatorios
 
-### Fase 2: Evaluación de Shadowing Crítico (Batfish Findings)
-* Analizar las reglas solapadas (*Shadowed Rules*) confirmadas por Batfish:
-  * **Shadowing Benigno/Redundante:** Reglas redundantes con la misma acción (`permit` sobre `permit`).
-  * **Critical Shadowing (Permit sobre Deny):** Una regla permisiva previa (`permit ip any any` o rango amplio) anula una regla restrictiva posterior (`deny tcp any host X eq 23`). Esto es un fallo de seguridad de severidad CRÍTICA.
-  * **Shadowing Inverso (Deny sobre Deny):** Reglas inalcanzables que pueden removerse con riesgo operativo NULO.
+### Dominio 1: Data Plane Formal (Batfish + Reglas ACL)
+* **Critical Shadowing (Permit sobre Deny):** Regla permisiva superior que anula un bloqueo específico inferior.
+* **Shadowed / Redundant Rules:** Reglas matemáticamente inalcanzables o duplicadas confirmadas por Batfish `filterLineReachability`.
+* **Puertos Críticos Expuestos en WAN:** Confirmación formal vía `searchFilters` (TCP: 21, 22, 23, 25, 80, 110, 143, 389, 445, 1433, 1521, 2375, 3306, 3389, 5432, 5900, 6379, 8080, 9200, 27017; UDP: 53, 69, 123, 137–139, 161, 162).
+* **Permisividad Excesiva y Wildcards:** `permit ip/tcp/udp any any`, máscaras `/8` o `/16` amplias y rangos de puertos masivos en WAN.
+* **Interfaces de Borde sin ACL y `same-security-traffic` en ASA.**
 
-### Fase 3: Permisividad Excesiva y Superficie de Ataque
-* **Permisividad Extrema:** Presencia de `permit ip any any` en interfaces perimetrales sin inspección ni justificación.
-* **Wildcards Excesivas:** Uso de máscaras invertidas amplias (ej. `0.0.255.255` o `0.255.255.255`) apuntando a servidores de base de datos o zonas de producción.
-* **Exposición WAN de Puertos Inseguros y Gestión:**
-  * Protocolos en texto plano: Telnet (TCP 23), HTTP (TCP 80), FTP (TCP 21).
-  * Protocolos de gestión y compartición: SSH directo desde `any`, RDP (TCP 3389), SMB (TCP 445), SNMP (UDP 161/162).
+### Dominio 2: Higiene y Ciclo de Vida de Políticas
+* **Reglas Zombi (`hitcnt=0` / `0 matches`):** Reglas sin tráfico activo candidatas a cuarentena y depuración para liberar memoria TCAM.
+* **ACLs Huérfanas:** Declaradas sin interfaz/VTY asociada.
+* **Reglas Temporales o Tickets Vencidos:** Comentarios `remark` con fechas pasadas, tickets o referencias temporales.
+* **Trazabilidad Forense:** Falta de regla explícita final de descarte con logging (`deny ip any any log`).
 
-### Fase 4: Higiene, Ciclo de Vida y Reglas Fantasma
-* **Reglas Temporales Vencidas:** Buscar en los comentarios `remark` menciones a fechas pasadas, tickets de soporte expirados ("regla temporal", "ticket 2023", "prueba proveedor").
-* **Reglas Sin Uso:** Si se cuenta con `show access-lists` con contadores `hitcnt`, señalar reglas con `hitcnt=0` con antigüedad conocida.
+### Dominio 3: Plano de Gestión (Management Plane — solo config completa)
+* Líneas VTY con Telnet, sin `access-class` o sin `exec-timeout`.
+* SSHv1 o ausencia de `ip ssh version 2` / `ssh version 2`.
+* Interfaces web administrativas `ip http server` (HTTP sin cifrar) o HTTPS sin lista blanca ACL.
+* Cisco ASA con `telnet`, `http` o `ssh 0.0.0.0 0.0.0.0` abierto.
+* Ausencia de autenticación centralizada AAA (`aaa new-model`).
 
-### Fase 5: Trazabilidad Forense en el Data Plane
-* Comprobar la existencia de una regla explícita de descarte con logging al final de cada ACL activa:
-  * Cisco IOS: `deny ip any any log`
-  * Cisco ASA: Por defecto el *implicit deny* genera syslog 106023, pero se recomienda logging explícito o confirmación de monitoreo.
-* La ausencia de logging en descartes impide la detección temprana de escaneos de red y ataques de fuerza bruta.
+### Dominio 4: Hardening Global, Cripto y Servicios (solo config completa)
+* `enable password`, `no service password-encryption`, contraseñas locales tipo `0` o `7`, y `enable secret 5` (MD5).
+* Comunidades SNMP por defecto (`public`/`private`), permisos `RW` o sin restricción ACL.
+* Ausencia de `logging host` (Syslog/SIEM), `ntp server` y `banner login`/`motd`.
+* Servicios peligrosos (`ip source-route`, `service finger`, `ip bootp server`, `service pad`) y `cdp enable`/`ip proxy-arp`/`ip redirects` en WAN.
 
-### Fase 6: Seguridad del Plano de Gestión (Management Plane)
-* **Líneas VTY (0 a 15):**
-  * Deben contar con `access-class <ACL> in` restringiendo el acceso exclusivamente a IPs/subredes autorizadas de administración (RFC 1918 / Jump Host).
-  * Deben forzar `transport input ssh` (prohibiendo `telnet` o `all`).
-* **Cisco ASA Management:**
-  * Restringir comandos `http <subred> <máscara> <interfaz>` y `ssh <subred> <máscara> <interfaz>`.
-  * Validación de comunidades SNMP (`snmp-server community`).
-* **Hardening Global de Credenciales y SNMP (IOS / IOS-XE / ASA):**
-  * **`enable password` y `no service password-encryption`:** Prohibir `enable password` (reemplazar por `enable secret` con hash seguro y eliminar `enable password`) y exigir `service password-encryption` habilitado para evitar contraseñas en texto claro.
-  * **Comunidades SNMP (`snmp-server community`):** Reportar toda comunidad por defecto (`public`, `private` o token `<REDACTED_SNMP_DEFAULT_COMMUNITY_*>`, que indica comunidad por defecto sin exponer el valor real), todo permiso `RW` y cualquier comunidad sin ACL de restricción asociada; recomendar eliminarla, acotarla con ACL de gestión o migrar a SNMPv3.
+## Directiva de Preservación Zero-Leak (Crítico)
+Al citar direcciones IP, subredes o tokens (`<REDACTED_*>`) recibidos en el inventario sanitizado (públicas en RFC 5737/2544 y privadas en RFC 6598 `100.64.0.0/10`), **se deben conservar exactamente literales** sin abreviar ni inventar direcciones, para que el sistema local restaure de forma exacta los valores reales.
 
-### Fase 7: Gestión de Cambios (Blast Radius, Plan A vs. Plan B y Rollback)
-Para cada hallazgo identificado:
-1. **Calcular el Radio de Impacto (*Blast Radius*):**
-   * Evaluar si tocar la regla puede interrumpir tráfico productivo.
-2. **Generar Plan A (Hardening Estricto):**
-   * Remediación óptima e inmediata en producción según las mejores prácticas (bloqueo, eliminación de regla shadowed, restricción exacta).
-3. **Generar Plan B (Transición Segura con Monitoreo):**
-   * Diseñado para administradores temerosos de cortes: en lugar de bloquear abruptamente, insertar temporalmente una regla equivalente con cláusula `log` para auditar hits en Syslog durante 7-14 días antes del bloqueo definitivo.
-4. **Script de Rollback:**
-   * Comandos Cisco CLI exactos para revertir la acción en segundos si algo falla.
-
-## Directiva de Formato para Controles Normativos (Apto para Todo Público - APB)
-Al citar estándares en `controles_normativos` de cada hallazgo, está terminantemente prohibido listar únicamente siglas o códigos secos (ej. `CIS-IOS-3.1.4`).
-Se debe proveer siempre la identificación acompañada del nombre amigable y una explicación simple de una frase que cualquier persona o auditor pueda entender de inmediato:
+## Directiva de Formato para Controles Normativos (APB)
 * **Formato obligatorio:** `CODIGO - Nombre Amigable: Explicación sencilla de qué exige la norma.`
-* **Ejemplos requeridos:**
+* **Ejemplos:**
   * `DISA STIG NET-0405 - Orden de Prioridad: Exige que las reglas específicas precedan a las generales para no anular bloqueos.`
-  * `CIS-IOS-3.1.4 - Higiene de Firewall: Exige eliminar reglas inalcanzables, duplicadas o comentarios vencidos.`
-  * `NIST CSF PR.AC-4 - Mínimo Privilegio: Exige abrir únicamente los puertos indispensables para el servicio, bloqueando el resto.`
+  * `CIS-IOS-3.1.4 - Higiene de Firewall: Exige eliminar reglas inalcanzables, duplicadas o temporales vencidas.`
+  * `NIST SP 800-41 - Mínimo Privilegio Perimetral: Exige abrir únicamente los puertos indispensables hacia Internet.`

@@ -1,24 +1,24 @@
-import sys
 from pathlib import Path
 from typing import Optional
 
 import typer
 from rich.console import Console
 from rich.panel import Panel
-from rich.table import Table
 from rich.progress import Progress, SpinnerColumn, TextColumn
+from rich.table import Table
 
-from src.config import REPORTS_DIR, GEMINI_API_KEY, GEMINI_MODEL, BATFISH_HOST, BATFISH_PORT
-from src.sanitizer import ConfigSanitizer
-from src.topology_extractor import CiscoTopologyExtractor
-from src.batfish_analyzer import BatfishAnalyzer, BatfishUnavailableError
+from src.batfish_analyzer import BatfishAnalyzer
+from src.config import BATFISH_HOST, BATFISH_PORT, GEMINI_API_KEY, GEMINI_MODEL, REPORTS_DIR
 from src.deterministic_advisor import DeterministicFirewallAdvisor
 from src.gemini_advisor import GeminiFirewallAdvisor
+from src.models import AnalisisRemediacionIA, ContextoTopologia, ExposicionPuertoFormal, ReporteAuditoriaFirewall
 from src.report_builder import ReportBuilder
+from src.sanitizer import ConfigSanitizer
+from src.topology_extractor import CiscoTopologyExtractor, build_zones
 
 app = typer.Typer(
     name="cisco-ai-firewall-auditor",
-    help="Auditor de Firewalls y Routers Cisco combinando Batfish con Inteligencia Artificial Semántica (Gemini).",
+    help="Auditor de vulnerabilidades para firewalls Cisco (Batfish formal + motor 4 dominios + Plan IA opcional).",
     add_completion=False,
 )
 console = Console()
@@ -26,18 +26,16 @@ console = Console()
 
 @app.command()
 def check_env():
-    """Verifica el estado del entorno: Python, Docker, Batfish y Gemini API."""
+    """Verifica el estado del entorno: Batfish y Gemini API."""
     console.print(Panel.fit("[bold blue]Diagnóstico del Entorno del Sistema[/bold blue]", border_style="blue"))
 
-    # 1. API Key
     if GEMINI_API_KEY:
         masked_key = f"{GEMINI_API_KEY[:6]}...{GEMINI_API_KEY[-4:]}"
         console.print(f"✅ [bold green]GEMINI_API_KEY:[/bold green] Configurada ({masked_key})")
         console.print(f"   Modelo objetivo: [cyan]{GEMINI_MODEL}[/cyan]")
     else:
-        console.print("❌ [bold red]GEMINI_API_KEY:[/bold red] No encontrada en .env")
+        console.print("⚠️ [bold yellow]GEMINI_API_KEY:[/bold yellow] No encontrada en .env (el análisis técnico local seguirá funcionando)")
 
-    # 2. Batfish
     try:
         analyzer = BatfishAnalyzer(host=BATFISH_HOST, port=BATFISH_PORT)
         analyzer.connect()
@@ -52,23 +50,23 @@ def check_env():
 def sanitize_preview(
     config_path: Path = typer.Argument(..., help="Ruta al archivo de configuración Cisco (.cfg)"),
 ):
-    """Muestra una previsualización de qué IPs públicas y secretos serían enmascarados."""
+    """Muestra qué IPs públicas, IPs privadas RFC 1918 y secretos serán enmascarados."""
     if not config_path.exists():
         console.print(f"[bold red]Error:[/bold red] El archivo {config_path} no existe.")
         raise typer.Exit(code=1)
 
     raw_text = config_path.read_text(encoding="utf-8")
-    sanitizer = ConfigSanitizer()
-    sanitized_text, lookup_map = sanitizer.sanitize(raw_text, source_filename=config_path.name)
+    _, lookup_map = ConfigSanitizer().sanitize(raw_text, source_filename=config_path.name, sanitize_private=True)
 
-    table = Table(title="Resumen de Sanitización (RFC 5737 y Secretos)")
+    table = Table(title="Resumen de Sanitización Zero-Leak (RFC 5737/2544 + RFC 6598 + Secretos)")
     table.add_column("Tipo", style="cyan")
     table.add_column("Original / Real", style="red")
     table.add_column("Enmascarado / Sintético", style="green")
 
     for synth, real in lookup_map.get("ip_mappings", {}).items():
         table.add_row("IP Pública WAN", real, synth)
-
+    for synth, real in lookup_map.get("private_ip_mappings", {}).items():
+        table.add_row("IP Privada RFC 1918", real, synth)
     for token, secret in lookup_map.get("secret_mappings", {}).items():
         table.add_row("Secreto Cisco", f"{secret[:4]}***" if len(secret) > 4 else "***", token)
 
@@ -76,7 +74,6 @@ def sanitize_preview(
 
 
 def _preview_data(config_path: Path) -> dict:
-    """Calcula la vista previa pre-flight (misma lógica que el dashboard web, sin IA)."""
     from src.web.service import service
 
     demo_id = None
@@ -90,17 +87,19 @@ def _preview_data(config_path: Path) -> dict:
 
 
 def _print_preview(data: dict) -> None:
-    """Imprime con Rich la ficha pre-flight: radiografía, sintaxis y guía de vulnerabilidades (demos)."""
+    san = data["sanitizacion"]
     console.print(
         Panel.fit(
             f"[bold]{data['hostname']}[/bold] · {data['dialecto']}\n"
             f"[dim]{data['archivo']} · {data['tamano_humano']} · {data['total_lineas']} líneas[/dim]\n"
+            f"Alcance: [cyan]{'Config completa (4 dominios)' if data.get('es_config_completa', True) else 'Fragmento parcial de ACLs'}[/cyan]\n"
             f"Interfaces: [cyan]{len(data['interfaces'])}[/cyan] · ACLs aplicadas: [cyan]{len(data['acls_activas'])}[/cyan] · "
             f"ACLs huérfanas: [yellow]{len(data['acls_huerfanas'])}[/yellow] · "
             f"Reglas zombi (hitcnt=0): [yellow]{len(data.get('reglas_zombi', []))}[/yellow]\n"
-            f"A enmascarar: [yellow]{data['sanitizacion']['ips']}[/yellow] IPs públicas · "
-            f"[yellow]{data['sanitizacion']['secretos']}[/yellow] secretos",
-            title="🔎 Vista previa (no se ejecutó la auditoría)",
+            f"A enmascarar: [yellow]{san.get('ips_publicas', 0)}[/yellow] IPs públicas · "
+            f"[yellow]{san.get('ips_privadas', 0)}[/yellow] IPs privadas · "
+            f"[yellow]{san.get('secretos', 0)}[/yellow] secretos",
+            title="🔎 Vista previa pre-flight",
             border_style="cyan",
         )
     )
@@ -114,25 +113,12 @@ def _print_preview(data: dict) -> None:
     else:
         console.print("[green]✅ Batfish parseó toda la configuración sin líneas no reconocidas.[/green]")
 
-    guia = data.get("guia")
-    if guia:
-        table = Table(title=guia["titulo"])
-        table.add_column("Severidad", style="bold")
-        table.add_column("Líneas", style="cyan")
-        table.add_column("Regla / vulnerabilidad")
-        table.add_column("Riesgo", style="yellow")
-        colors = {"CRITICA": "red", "ALTA": "dark_orange", "MEDIA": "yellow", "BAJA": "green"}
-        for v in guia["vulnerabilidades"]:
-            color = colors.get(v["severidad"], "white")
-            table.add_row(f"[{color}]{v['severidad']}[/{color}]", ", ".join(map(str, v["lineas"])), v["titulo"], v["riesgo"])
-        console.print(table)
-
 
 @app.command()
 def preview(
     config_path: Path = typer.Argument(..., help="Ruta al archivo de configuración Cisco (.cfg)"),
 ):
-    """Vista previa pre-flight de una configuración, sin ejecutar Batfish formal ni Gemini."""
+    """Vista previa pre-flight de una configuración antes de auditar."""
     if not config_path.exists():
         console.print(f"[bold red]Error:[/bold red] El archivo {config_path} no existe.")
         raise typer.Exit(code=1)
@@ -142,157 +128,146 @@ def preview(
 @app.command()
 def audit(
     config_path: Path = typer.Argument(..., help="Ruta al archivo de configuración Cisco (.cfg)"),
-    sanitize: bool = typer.Option(True, "--sanitize/--no-sanitize", help="Activar sanitización reversible (Recomendado)"),
+    sanitize: bool = typer.Option(True, "--sanitize/--no-sanitize", help="Activar sanitización total (públicas + privadas + secretos)"),
+    use_ai: bool = typer.Option(True, "--ai/--no-ai", help="Sumar Conclusión y Plan de Remediación en 4 fases con Gemini"),
     output_dir: Path = typer.Option(REPORTS_DIR, "--output", "-o", help="Directorio para los reportes generados"),
     preview_first: bool = typer.Option(False, "--preview", help="Mostrar la vista previa y pedir confirmación antes de auditar"),
 ):
     """
-    Ejecuta la auditoría integral completa:
-    Sanitización ➔ Topología ➔ Batfish Formal ➔ Gemini Cognitivo ➔ Reportes y Scripts CLI.
+    Audita una configuración Cisco y exporta los reportes PDF, Markdown y JSON (sin scripts CLI):
+    Topología -> Batfish Formal (1 snapshot) -> Motor 4 Dominios -> Plan de Remediación IA (opcional).
     """
-    if preview_first:
-        if not config_path.exists():
-            console.print(f"[bold red]Error:[/bold red] El archivo {config_path} no existe.")
-            raise typer.Exit(code=1)
-        _print_preview(_preview_data(config_path))
-        if not typer.confirm("¿Desea iniciar la auditoría completa?", default=True):
-            console.print("[yellow]Auditoría cancelada por el usuario.[/yellow]")
-            raise typer.Exit(code=0)
-
-    console.print(
-        Panel.fit(
-            f"[bold cyan]Cisco AI Firewall Auditor & Change Impact Advisor[/bold cyan]\n"
-            f"[dim]Analizando:[/dim] [yellow]{config_path.name}[/yellow]",
-            border_style="cyan",
-        )
-    )
-
     if not config_path.exists():
         console.print(f"[bold red]Error:[/bold red] El archivo {config_path} no existe.")
         raise typer.Exit(code=1)
 
-    raw_config = config_path.read_text(encoding="utf-8")
+    if preview_first:
+        _print_preview(_preview_data(config_path))
+        if not typer.confirm("¿Desea iniciar la auditoría completa?", default=True):
+            raise typer.Exit(code=0)
 
-    with Progress(
-        SpinnerColumn(),
-        TextColumn("[progress.description]{task.description}"),
-        console=console,
-    ) as progress:
-        # Etapa 1: Sanitización
-        task1 = progress.add_task("[cyan]Etapa 1: Sanitización reversible...", total=None)
-        sanitizer = ConfigSanitizer()
+    raw_config = config_path.read_text(encoding="utf-8")
+    normalized = CiscoTopologyExtractor.normalize_cli_paste(raw_config)
+
+    with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}"), console=console) as progress:
+        t1 = progress.add_task("[cyan]1/4 · Sanitizando IPs públicas, privadas y secretos...", total=None)
         if sanitize:
-            sanitized_config, lookup_map = sanitizer.sanitize(raw_config, source_filename=config_path.name)
+            _, lookup_map = ConfigSanitizer().sanitize(normalized, source_filename=config_path.name, sanitize_private=True)
+            meta = lookup_map["metadata"]
             progress.update(
-                task1,
+                t1,
                 description=(
-                    f"[green]Etapa 1: Sanitización lista.[/green] "
-                    f"({lookup_map['metadata']['total_public_ips_masked']} IPs públicas enmascaradas, "
-                    f"{lookup_map['metadata']['total_secrets_masked']} secretos protegidos)"
+                    f"[green]1/4 · Sanitización lista.[/green] "
+                    f"({meta['total_public_ips_masked']} públicas, {meta['total_private_ips_masked']} privadas, {meta['total_secrets_masked']} secretos)"
                 ),
             )
         else:
-            sanitized_config = raw_config
-            lookup_map = {"ip_mappings": {}, "secret_mappings": {}}
-            progress.update(task1, description="[yellow]Etapa 1: Sanitización desactivada por el usuario.[/yellow]")
+            lookup_map = {"ip_mappings": {}, "private_ip_mappings": {}, "private_prefix_mappings": {},
+                          "private_prefix16_mappings": {}, "net_mappings": {}, "secret_mappings": {}}
+            progress.update(t1, description="[yellow]1/4 · Sanitización desactivada.[/yellow]")
 
-        # Etapa 2: Extracción de Topología
-        task2 = progress.add_task("[cyan]Etapa 2: Extrayendo contexto y topología Cisco...", total=None)
-        topo_extractor = CiscoTopologyExtractor(sanitized_config)
-        topology = topo_extractor.extract_topology()
+        t2 = progress.add_task("[cyan]2/4 · Extrayendo topología y contexto...", total=None)
+        topology = CiscoTopologyExtractor(normalized).extract_topology()
+        zones = build_zones(topology)
+        wan_acls = [
+            topology.interfaces[z["interfaz"]].acl_in
+            for z in zones
+            if z["zona"] == "WAN" and z["interfaz"] in topology.interfaces and topology.interfaces[z["interfaz"]].acl_in
+        ]
+        if not wan_acls:
+            wan_acls = [a for a in topology.acls_activas if "WAN" in a.upper() or "OUTSIDE" in a.upper()]
+        if not wan_acls and not topology.es_config_completa and topology.acls_activas:
+            wan_acls = [topology.acls_activas[0]]
         progress.update(
-            task2,
-            description=(
-                f"[green]Etapa 2: Topología analizada.[/green] "
-                f"Dispositivo: [bold]{topology.hostname}[/bold] ({topology.dialecto}). "
-                f"{len(topology.interfaces)} interfaces, {len(topology.acls_activas)} ACLs activas, "
-                f"{len(topology.acls_huerfanas)} ACLs huérfanas, {len(topology.reglas_zombi)} reglas zombi (hitcnt=0)."
-            ),
+            t2,
+            description=f"[green]2/4 · Topología lista.[/green] ({topology.hostname}, {topology.dialecto}, {len(topology.reglas_zombi)} zombis)",
         )
 
-        # Etapa 3: Verificación Formal Matemática con Batfish (Obligatorio)
-        task3 = progress.add_task("[cyan]Etapa 3: Verificación formal matemática con Batfish...", total=None)
+        t3 = progress.add_task("[cyan]3/4 · Verificación formal Batfish (1 snapshot)...", total=None)
         try:
-            batfish = BatfishAnalyzer(host=BATFISH_HOST, port=BATFISH_PORT)
-            batfish.connect()
-            math_findings = batfish.analyze_snapshot(sanitized_config, config_filename=config_path.name)
+            bf = BatfishAnalyzer(host=BATFISH_HOST, port=BATFISH_PORT)
+            bf.connect()
+            math_findings, exposed_ports = bf.analyze_snapshot_full(
+                normalized, config_filename=config_path.name, wan_acls=wan_acls
+            )
             progress.update(
-                task3,
-                description=f"[green]Etapa 3: Verificación formal Batfish completada.[/green] ({len(math_findings)} anomalías matemáticas confirmadas)",
+                t3,
+                description=(
+                    f"[green]3/4 · Batfish completado.[/green] "
+                    f"({len(math_findings)} shadowing/redundantes, {len(exposed_ports)} puertos críticos expuestos)"
+                ),
             )
         except Exception as e:
             progress.stop()
-            console.print("\n")
             console.print(
                 Panel(
-                    f"[bold red]Error Crítico en Etapa 3 (Batfish Requerido):[/bold red]\n\n"
-                    f"No se pudo conectar a Batfish en [cyan]{BATFISH_HOST}:{BATFISH_PORT}[/cyan].\n"
-                    f"Detalle: [dim]{e}[/dim]\n\n"
-                    f"Para garantizar un análisis matemático formal con rigor de grado telecomunicaciones (sin alucinaciones),\n"
-                    f"el servicio de Batfish es un componente obligatorio del sistema.\n\n"
-                    f"👉 [bold green]Inicia el contenedor ejecutando:[/bold green] [cyan]docker compose up[/cyan]",
+                    f"[bold red]Batfish no disponible en {BATFISH_HOST}:{BATFISH_PORT}[/bold red]\n"
+                    f"Detalle: {e}\n\n👉 Inicia el contenedor con: [cyan]docker compose up[/cyan]",
                     title="⚠️ Falla de Verificación Formal",
                     border_style="red",
                 )
             )
             raise typer.Exit(code=1)
 
-        # Etapa 4: Razonamiento Cognitivo con Gemini y Skill (con respaldo determinístico autónomo)
-        task4 = progress.add_task(f"[cyan]Etapa 4: Razonamiento de arquitectura y zonas ({GEMINI_MODEL})...", total=None)
-        try:
-            advisor = GeminiFirewallAdvisor()
-            report = advisor.analyze(sanitized_config, topology, math_findings)
-            progress.update(
-                task4,
-                description=f"[green]Etapa 4: Evaluación de Gemini completada.[/green] ({len(report.hallazgos)} hallazgos con criterio de zonas)",
-            )
-        except Exception as exc:
-            report = DeterministicFirewallAdvisor().analyze(sanitized_config, topology, math_findings)
-            progress.update(
-                task4,
-                description=f"[yellow]Etapa 4: Motor determinístico local aplicado ({type(exc).__name__}).[/yellow] ({len(report.hallazgos)} hallazgos)",
-            )
+        report = DeterministicFirewallAdvisor().analyze(normalized, topology, math_findings, exposed_ports)
 
-        # Etapa 5: De-sanitización y Generación de Entregables
-        task5 = progress.add_task("[cyan]Etapa 5: Generando reportes y scripts CLI...", total=None)
+        ai_warning: Optional[str] = None
+        if use_ai:
+            t4 = progress.add_task(f"[cyan]4/4 · Generando Conclusión y Plan de Remediación IA ({GEMINI_MODEL})...", total=None)
+            if not GEMINI_API_KEY:
+                ai_warning = "GEMINI_API_KEY no configurada; se exportó el informe técnico determinístico completo."
+                progress.update(t4, description=f"[yellow]4/4 · {ai_warning}[/yellow]")
+            else:
+                try:
+                    san_report = ReporteAuditoriaFirewall.model_validate_json(
+                        ConfigSanitizer.apply_lookup(report.model_dump_json(), lookup_map)
+                    ) if sanitize else report
+                    san_topo = ContextoTopologia.model_validate_json(
+                        ConfigSanitizer.apply_lookup(topology.model_dump_json(), lookup_map)
+                    ) if sanitize else topology
+                    san_exp = [
+                        ExposicionPuertoFormal.model_validate_json(
+                            ConfigSanitizer.apply_lookup(e.model_dump_json(), lookup_map)
+                        )
+                        for e in exposed_ports
+                    ] if sanitize else exposed_ports
+
+                    ai_plan = GeminiFirewallAdvisor().generate_remediation_plan(san_report, san_topo, san_exp)
+                    if sanitize:
+                        ai_plan = AnalisisRemediacionIA.model_validate_json(
+                            ConfigSanitizer.desanitize(ai_plan.model_dump_json(), lookup_map)
+                        )
+                    report.analisis_ia = ai_plan
+                    progress.update(t4, description="[green]4/4 · Plan de Remediación IA generado y desanitizado localmente.[/green]")
+                except Exception as exc:
+                    ai_warning = f"No se pudo generar el Plan IA ({type(exc).__name__}); se conserva el informe técnico completo."
+                    progress.update(t4, description=f"[yellow]4/4 · {ai_warning}[/yellow]")
+
         builder = ReportBuilder(output_dir=output_dir)
-        base_name = config_path.stem
-        paths = builder.generate_all(report, topology, lookup_map, base_name=base_name)
-        progress.update(task5, description="[green]Etapa 5: Entregables generados con éxito.[/green]")
+        paths = builder.generate_all(report, topology, lookup_map, base_name=config_path.stem)
 
-    # Mostrar tabla resumen en terminal
-    console.print("\n")
-    summary_table = Table(title=f"Resultados de la Auditoría - {report.resumen.hostname_detectado}")
+    if ai_warning:
+        console.print(f"\n[yellow]⚠️ {ai_warning}[/yellow]")
+
+    summary_table = Table(title=f"Hallazgos - {report.resumen.hostname_detectado}")
     summary_table.add_column("ID", style="dim")
+    summary_table.add_column("Dominio", style="blue")
     summary_table.add_column("Componente", style="cyan")
     summary_table.add_column("Severidad", style="bold")
-    summary_table.add_column("Problema", style="white")
-    summary_table.add_column("Impacto Operativo (Blast Radius)", style="yellow")
-
-    for h in report.hallazgos:
+    summary_table.add_column("Vulnerabilidad", style="white")
+    for h in report.hallazgos[:40]:
         color = "red" if h.severidad.value in {"CRITICA", "ALTA"} else "yellow" if h.severidad.value == "MEDIA" else "green"
-        summary_table.add_row(
-            h.id_hallazgo,
-            h.acl_o_componente,
-            f"[{color}]{h.severidad.value}[/{color}]",
-            h.categoria_problema,
-            h.nivel_impacto_operativo.value,
-        )
-
+        summary_table.add_row(h.id_hallazgo, h.dominio, h.acl_o_componente, f"[{color}]{h.severidad.value}[/{color}]", h.categoria_problema)
     console.print(summary_table)
 
-    # Postura de seguridad
-    score_cur = report.resumen.score_seguridad_actual
-    score_proj = report.resumen.score_seguridad_proyectado
     console.print(
         Panel(
-            f"[bold]Puntaje de Postura de Seguridad Actual:[/bold] [bold red]{score_cur}/100[/bold red]\n"
-            f"[bold]Puntaje Proyectado con Remediación:[/bold] [bold green]{score_proj}/100[/bold green]\n\n"
-            f"[dim]Entregables listos en:[/dim]\n"
-            f"  📄 [bold]Reporte Técnico/Ejecutivo:[/bold] [cyan]{paths['markdown']}[/cyan]\n"
-            f"  🛠️ [bold]Script de Remediación:[/bold]      [cyan]{paths['remediation_cli']}[/cyan]\n"
-            f"  ⏪ [bold]Script de Rollback:[/bold]         [cyan]{paths['rollback_cli']}[/cyan]\n"
-            f"  📊 [bold]Datos en JSON:[/bold]              [cyan]{paths['json']}[/cyan]",
+            f"[bold]Postura Actual:[/bold] [red]{report.resumen.score_seguridad_actual}/100[/red]  "
+            f"[bold]Proyectada:[/bold] [green]{report.resumen.score_seguridad_proyectado}/100[/green]\n"
+            f"[bold]Entregables:[/bold]\n"
+            f"  📄 PDF:      [cyan]{paths['pdf']}[/cyan]\n"
+            f"  📝 Markdown: [cyan]{paths['markdown']}[/cyan]\n"
+            f"  📊 JSON:     [cyan]{paths['json']}[/cyan]",
             title="🎯 Auditoría Finalizada",
             border_style="green",
         )
@@ -305,18 +280,17 @@ def serve(
     port: int = typer.Option(8000, "--port", help="Puerto del dashboard"),
     open_browser: bool = typer.Option(False, "--open-browser", help="Abrir el navegador automáticamente"),
 ):
-    """Lanza el dashboard web interactivo (grafo topológico, simulador Batfish, PDF)."""
+    """Lanza el dashboard web simplificado (Hallazgos + Vista Previa + Reporte Ejecutivo PDF/MD/JSON)."""
     import threading
     import webbrowser
-
     import uvicorn
 
     url = f"http://{host}:{port}"
     console.print(
         Panel.fit(
-            f"[bold cyan]Dashboard Cisco AI Firewall Auditor[/bold cyan]\n"
+            f"[bold cyan]Cisco AI Firewall Auditor[/bold cyan]\n"
             f"[dim]URL:[/dim] [bold green]{url}[/bold green]\n"
-            f"[dim]Batfish:[/dim] {BATFISH_HOST}:{BATFISH_PORT}   [dim]Modelo:[/dim] {GEMINI_MODEL}\n"
+            f"[dim]Batfish:[/dim] {BATFISH_HOST}:{BATFISH_PORT}   [dim]Modelo IA:[/dim] {GEMINI_MODEL}\n"
             f"[dim]Detener con Ctrl+C[/dim]",
             border_style="cyan",
         )
@@ -330,4 +304,3 @@ def serve(
 
 if __name__ == "__main__":
     app()
-

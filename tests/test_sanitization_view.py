@@ -1,23 +1,34 @@
 from src.sanitizer import ConfigSanitizer
-from tests.conftest import IOS_CONFIG
 
 
-def test_sanitization_view_masks_secrets_and_lists_ips():
-    san, lookup = ConfigSanitizer().sanitize(IOS_CONFIG)
-    view = ConfigSanitizer.build_sanitization_view(IOS_CONFIG, san, lookup)
+def test_sanitization_view_masks_secrets_and_lists_public_and_private_ips():
+    raw = (
+        "enable secret MyTopSecret123\n"
+        "ip address 200.45.112.18 255.255.255.248\n"
+        "ip address 192.168.10.1 255.255.255.0\n"
+        "permit ip host 200.45.112.18 host 192.168.10.5\n"
+    )
+    sanitized, lookup = ConfigSanitizer().sanitize(raw, sanitize_private=True)
+    view = ConfigSanitizer.build_sanitization_view(raw, sanitized, lookup)
 
-    assert view["total_ips"] == 1 and view["total_secretos"] == 1
-    assert view["lineas_modificadas"] >= 3
-    ip_row = next(r for r in view["reemplazos"] if r["categoria"] == "ip")
-    assert ip_row["original"] == "200.45.112.18" and ip_row["ocurrencias"] == 2
+    assert view["total_ips_publicas"] == 1
+    assert view["total_ips_privadas"] == 2
+    assert view["total_ips"] == 3
+    assert view["total_secretos"] == 1
+    assert view["lineas_modificadas"] == 4
+    assert view["diff_truncado"] is False
 
-    secret_row = next(r for r in view["reemplazos"] if r["categoria"] == "secreto")
-    assert "supersecretvalue" not in str(view) and "$1$abcd$supersecretvalue" not in str(view)
-    assert secret_row["reemplazo"].startswith("<REDACTED_")
+    # Jamás debe filtrarse el secreto en claro
+    assert "MyTopSecret123" not in str(view)
+
+    cats = {r["categoria"] for r in view["reemplazos"]}
+    assert cats == {"ip_publica", "ip_privada", "secreto"}
 
 
-def test_sanitization_view_empty_when_nothing_to_mask():
-    cfg = "hostname X\ninterface Gi0/0\n ip address 10.0.0.1 255.255.255.0\n"
-    san, lookup = ConfigSanitizer().sanitize(cfg)
-    view = ConfigSanitizer.build_sanitization_view(cfg, san, lookup)
-    assert view["reemplazos"] == [] and view["diff"] == []
+def test_sanitization_view_truncates_large_diff():
+    raw = "\n".join(f"permit ip host 10.0.{i // 200}.{(i % 200) + 1} any" for i in range(650))
+    sanitized, lookup = ConfigSanitizer().sanitize(raw, sanitize_private=True)
+    view = ConfigSanitizer.build_sanitization_view(raw, sanitized, lookup)
+    assert view["lineas_modificadas"] == 650
+    assert view["diff_truncado"] is True
+    assert len(view["diff"]) == ConfigSanitizer.MAX_DIFF_LINES

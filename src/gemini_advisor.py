@@ -1,39 +1,44 @@
+"""
+Motor cognitivo aditivo impulsado por Google Gemini (`google-genai`).
+
+Cuando el botón de IA está activado, Gemini NO recibe el archivo `.cfg` crudo de miles de líneas,
+sino el inventario completo, compacto y 100 % sanitizado (IPs públicas RFC 5737/2544 + privadas
+RFC 6598 + secretos redaccionados) de los hallazgos detectados por Batfish + motor determinístico.
+Retorna `AnalisisRemediacionIA`: Conclusión Ejecutiva, Qué Vulnerabilidades Atacar Primero y un
+Plan de Remediación Profesional en 4 Fases con SLAs (sin comandos CLI ni rollback).
+"""
 import json
 import time
-from pathlib import Path
-from typing import List, Optional, Type, TypeVar
+from collections import Counter
+from typing import Any, Dict, List, Optional, Tuple, Type, TypeVar
+
 from google import genai
 from google.genai import types
 from pydantic import BaseModel
 
 from src.config import GEMINI_API_KEY, GEMINI_MODEL, SKILLS_DIR
-from src.deterministic_advisor import DeterministicFirewallAdvisor, enrich_report_zone_context
 from src.models import (
+    AnalisisRemediacionIA,
     ContextoTopologia,
-    DictamenExcepcionIA,
-    HallazgoFirewall,
-    HallazgoMatematico,
+    ExposicionPuertoFormal,
     ReporteAuditoriaFirewall,
 )
+from src.prioritization import ordered_findings
 
 TModel = TypeVar("TModel", bound=BaseModel)
+
 _FALLBACK_MODELS = (
-    "gemini-3.5-flash-lite",
-    "gemini-flash-lite-latest",
-    "gemini-3.5-flash",
-    "gemini-3.6-flash",
-    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
+    "gemini-2.0-flash",
     "gemini-flash-latest",
-    "gemini-3.8-flash",
 )
-_REQUEST_TIMEOUT_MS = 25_000
+_REQUEST_TIMEOUT_MS = 35_000
+MAX_DETAILED_FINDINGS_FOR_AI = 60
 
 
 class GeminiFirewallAdvisor:
-    """
-    Motor cognitivo de ciberseguridad impulsado por Gemini.
-    Inyecta la Skill especializada y exige salida estructurada bajo Pydantic.
-    """
+    """Generador de Conclusión Ejecutiva y Plan de Remediación Profesional (modo híbrido aditivo)."""
 
     def __init__(self, api_key: str = GEMINI_API_KEY, model_name: str = GEMINI_MODEL):
         self.api_key = api_key
@@ -41,8 +46,8 @@ class GeminiFirewallAdvisor:
         self.client = genai.Client(api_key=self.api_key) if self.api_key else None
 
     def _load_skill_knowledge(self) -> str:
-        """Carga y consolida SKILL.md y los archivos de referencias normativas."""
-        knowledge_parts = []
+        """Carga y consolida SKILL.md y las referencias normativas actualizadas."""
+        knowledge_parts: List[str] = []
 
         skill_md = SKILLS_DIR / "SKILL.md"
         if skill_md.exists():
@@ -56,55 +61,145 @@ class GeminiFirewallAdvisor:
 
         return "\n\n".join(knowledge_parts)
 
-    def analyze(
-        self,
-        sanitized_config: str,
-        topology: ContextoTopologia,
-        math_findings: List[HallazgoMatematico],
-    ) -> ReporteAuditoriaFirewall:
+    @staticmethod
+    def build_compact_inventory(
+        sanitized_report: ReporteAuditoriaFirewall,
+        sanitized_topology: ContextoTopologia,
+        sanitized_exposures: Optional[List[ExposicionPuertoFormal]] = None,
+    ) -> Dict[str, Any]:
         """
-        Envía la configuración sanitizada, el contexto topológico y los hallazgos matemáticos
-        a Gemini para generar el reporte de auditoría y plan de decisión estructurado.
+        Construye un inventario completo pero compacto y apto para firewalls con ACLs masivas.
+        - Incluye siempre métricas globales exactas por severidad y dominio.
+        - Envía el detalle completo de los top `MAX_DETAILED_FINDINGS_FOR_AI` hallazgos priorizados.
+        - Agrupa el resto por `(categoria_problema, acl_o_componente)` con conteo y muestra.
+        """
+        ordered = ordered_findings(sanitized_report)
+        sev_counts = Counter(h.severidad.value for h in ordered)
+        dom_counts = Counter(h.dominio for h in ordered)
+
+        detailed: List[Dict[str, Any]] = []
+        for h in ordered[:MAX_DETAILED_FINDINGS_FOR_AI]:
+            detailed.append({
+                "id": h.id_hallazgo,
+                "severidad": h.severidad.value,
+                "dominio": h.dominio,
+                "componente": h.acl_o_componente,
+                "categoria": h.categoria_problema,
+                "regla": h.linea_o_regla_afectada,
+                "confirmado_batfish": h.confirmado_por_batfish,
+                "impacto_operativo": h.nivel_impacto_operativo.value,
+                "sentido_zonas": h.sentido_flujo_zonas,
+                "punto_critico": h.punto_critico_error,
+                "accion_consola_base": h.accion_recomendada_consola,
+            })
+
+        grouped_rest: List[Dict[str, Any]] = []
+        if len(ordered) > MAX_DETAILED_FINDINGS_FOR_AI:
+            buckets: Dict[Tuple[str, str], List[Any]] = {}
+            for h in ordered[MAX_DETAILED_FINDINGS_FOR_AI:]:
+                key = (h.categoria_problema, h.acl_o_componente)
+                buckets.setdefault(key, []).append(h)
+            for (cat, comp), items in sorted(buckets.items(), key=lambda kv: -len(kv[1])):
+                grouped_rest.append({
+                    "categoria": cat,
+                    "componente": comp,
+                    "severidad": items[0].severidad.value,
+                    "dominio": items[0].dominio,
+                    "cantidad": len(items),
+                    "ids_ejemplo": [i.id_hallazgo for i in items[:5]],
+                    "reglas_ejemplo": [i.linea_o_regla_afectada for i in items[:3]],
+                })
+
+        return {
+            "equipo": {
+                "hostname": sanitized_topology.hostname,
+                "dialecto": sanitized_topology.dialecto,
+                "config_completa": sanitized_topology.es_config_completa,
+                "total_lineas_config": sanitized_topology.total_lineas_config,
+                "interfaces": [
+                    {
+                        "nombre": n,
+                        "descripcion": i.descripcion,
+                        "ip": i.ip_address,
+                        "mascara": i.mascara,
+                        "acl_in": i.acl_in,
+                        "acl_out": i.acl_out,
+                        "security_level": i.security_level,
+                    }
+                    for n, i in sanitized_topology.interfaces.items()
+                ],
+                "acls_activas": sanitized_topology.acls_activas,
+                "acls_huerfanas": sanitized_topology.acls_huerfanas,
+                "total_reglas_zombi": len(sanitized_topology.reglas_zombi),
+                "vty_access_class": sanitized_topology.vty_access_class,
+                "vty_transport_input": sanitized_topology.vty_transport_input,
+            },
+            "resumen_numerico": {
+                "score_actual": sanitized_report.resumen.score_seguridad_actual,
+                "score_proyectado": sanitized_report.resumen.score_seguridad_proyectado,
+                "total_hallazgos": len(ordered),
+                "por_severidad": dict(sev_counts),
+                "por_dominio": dict(dom_counts),
+                "puertos_criticos_batfish": [
+                    {"acl": e.acl, "servicio": e.servicio, "protocolo": e.protocolo, "puerto": e.puerto}
+                    for e in (sanitized_exposures or [])
+                ],
+            },
+            "hallazgos_detallados": detailed,
+            "hallazgos_adicionales_agrupados": grouped_rest,
+        }
+
+    def generate_remediation_plan(
+        self,
+        sanitized_report: ReporteAuditoriaFirewall,
+        sanitized_topology: ContextoTopologia,
+        sanitized_exposures: Optional[List[ExposicionPuertoFormal]] = None,
+    ) -> AnalisisRemediacionIA:
+        """
+        Genera el bloque aditivo `AnalisisRemediacionIA` a partir del inventario ya sanitizado.
+        Jamás envía el `.cfg` completo ni solicita comandos CLI / rollback.
         """
         if not self.client:
-            raise ValueError("GEMINI_API_KEY no configurada. Por favor revisa tu archivo .env.")
+            raise ValueError("GEMINI_API_KEY no configurada. Revisa tu archivo .env.")
+
+        inventory = self.build_compact_inventory(sanitized_report, sanitized_topology, sanitized_exposures)
 
         system_instruction = (
-            "Eres el Cisco AI Firewall Auditor & Change Impact Advisor. "
-            "Tu misión es auditar configuraciones de firewalls y routers Cisco con máximo rigor técnico, "
-            "evaluar el radio de impacto operativo (Blast Radius) y formular opciones de remediación Plan A vs Plan B. "
-            "DEBES cumplir estrictamente las normas CIS Controls, DISA STIG y NIST CSF provistas en tus directivas.\n\n"
+            "Eres un Arquitecto Principal de Seguridad de Redes y Gestión de Riesgos de Firewalls Cisco "
+            "gestionados en la nube/consola web (no por CLI). Tu tarea es elaborar una Conclusión Ejecutiva, "
+            "definir exactamente QUÉ VULNERABILIDADES ATACAR PRIMERO y estructurar un Plan de Remediación "
+            "Profesional en 4 Fases con SLAs corporativos reales (SSVC + NIST SP 800-41 + CIS Benchmarks + DISA STIG).\n\n"
             f"{self._load_skill_knowledge()}"
         )
 
         user_prompt = (
-            "A continuación tienes los datos de la auditoría técnica para evaluar:\n\n"
-            f"1. RESUMEN DE TOPOLOGÍA DETECTADA:\n"
-            f"{topology.model_dump_json(indent=2)}\n\n"
-            f"2. RESULTADOS DE VERIFICACIÓN FORMAL MATEMÁTICA (BATFISH / DETERMINÍSTICO):\n"
-            f"{json.dumps([f.model_dump() for f in math_findings], indent=2)}\n\n"
-            f"3. CONFIGURACIÓN SANITIZADA DEL DISPOSITIVO:\n"
-            f"```cisco\n{sanitized_config}\n```\n\n"
-            "INSTRUCCIONES CRÍTICAS:\n"
-            "- Debes incluir TODOS los hallazgos matemáticos confirmados por Batfish/verificador.\n"
-            "- Si 'reglas_zombi' en la topología contiene reglas con hit_count=0 (hitcnt=0 / 0 matches), repórtalas como reglas zombi/inactivas candidatas a depuración con impacto operativo NULO o BAJO para optimizar memoria TCAM.\n"
-            "- Identifica además vulnerabilidades normativas (puertos inseguros o administrativos expuestos en WAN como Telnet/23, RDP/3389, SSH/22, SMB/445, bases de datos 3306/1433/5432 o FTP/21 —incluyendo reglas sin comentario remark ni número de secuencia—, falta de deny ip any any log, permisividad excesiva, VTY inseguras, etc.).\n"
-            "- Evalúa también el HARDENING GLOBAL del equipo: presencia de 'enable password' (exigir 'enable secret'), 'no service password-encryption', y líneas 'snmp-server community' sin ACL asociada, con permiso RW o con token '<REDACTED_SNMP_DEFAULT_COMMUNITY_*>' (indica comunidad por defecto public/private).\n"
-            "- Para cada hallazgo, proporciona un Plan A (Hardening Estricto) y un Plan B (Transición con Logging de prueba).\n"
-            "- En 'desglose_visual', desglosa con total precisión la(s) regla(s): si es una colisión/shadowing/redundancia genera 2 filas comparativas ('Regla Superior (Bloqueadora)' vs 'Regla Inferior (Oculta/Tapada)') con rol, secuencia, acción (PERMIT/DENY), protocolo, origen, destino, puerto y estado del flujo. Si es una regla individual (exposición WAN, permisividad, regla temporal), genera 1 fila ('Regla Única').\n"
-            "- En 'punto_critico_error', redacta 1 frase concisa y clara remarcando con precisión quirúrgica dónde reside el choque o la vulnerabilidad.\n"
-            "- CRITERIO ARQUITECTÓNICO DE ZONAS Y USO DE 'ANY' (MUY IMPORTANTE):\n"
-            "  * Evalúa siempre la dirección del flujo entre zonas ('sentido_flujo_zonas'): no es lo mismo una regla de SALIDA desde una zona segura hacia una menos segura (ej. LAN ➔ WAN/Internet) que una regla de ENTRADA desde una zona insegura (WAN ➔ DMZ/LAN).\n"
-            "  * En 'veredicto_flexibilidad_any' y 'criterio_arquitectonico_ia', emite una opinión de arquitecto pragmático: explica cuándo SÍ es válido dar libertad con 'any' (ej. destino 'any' en salida de LAN a Internet para navegación web/DNS, u origen 'any' hacia un único host público en DMZ) y qué controles compensatorios aplicar (acotar el origen a la subred LAN para evitar spoofing, bloquear puertos laterales críticos como SMB/445 y exigir reglas específicas hacia la DMZ), en vez de exigir a ciegas que todo sea hiper-específico cuando eso rompería la salida a Internet.\n"
-            "- En 'controles_normativos', NUNCA pongas solo códigos secos (como 'CIS-IOS-3.1.4'). DEBES redactar cada control en formato para todo público (APB): 'CODIGO - Nombre Amigable: Explicación sencilla de 1 renglón de qué exige la norma'.\n"
-            "- Devuelve ÚNICAMENTE la estructura JSON que valida exactamente contra el esquema requerido."
+            "Analiza el siguiente inventario completo y sanitizado de vulnerabilidades confirmadas "
+            "(Batfish formal + motor determinístico de 4 dominios):\n\n"
+            f"{json.dumps(inventory, ensure_ascii=False, indent=2)}\n\n"
+            "INSTRUCCIONES OBLIGATORIAS:\n"
+            "1. CONSERVACIÓN EXACTA DE IPs Y SUBREDES: Toda dirección IP, subred, token <REDACTED_*> y nombre de ACL "
+            "que cites DEBE mantenerse EXACTAMENTE literal tal como aparece en el JSON de entrada (no abrevies, no "
+            "redondees ni inventes direcciones nuevas). Esto es crítico para la restauración local automática.\n"
+            "2. PROHIBIDO COMANDOS CLI O ROLLBACK: Este firewall se administra por consola web/nube. Describe acciones "
+            "operativas claras de consola (qué política/regla/parámetro ajustar), nunca bloques `configure terminal`, "
+            "`no access-list` ni scripts de rollback.\n"
+            "3. 'conclusion_ejecutiva': Dictamen claro del riesgo real, impacto al negocio y coherencia de la postura actual.\n"
+            "4. 'vectores_ataque_principales': Lista concreta de los vectores de compromiso más probables.\n"
+            "5. 'que_atacar_primero': Prioriza las vulnerabilidades más críticas (máx. 8–10 ítems) cruzando exposición WAN × "
+            "explotabilidad × blast radius × esfuerzo operativo, marcando 'es_quick_win=true' cuando el riesgo de cambio es NULO o BAJO.\n"
+            "6. 'plan_remediacion_fases': Estructura EXACTAMENTE 4 fases profesionales:\n"
+            "   - Fase 1 — P1 Emergencia / Contención Inmediata (SLA: 24–48 horas)\n"
+            "   - Fase 2 — P2 Corto Plazo / Cierre de Exposición Alta (SLA: 7–14 días)\n"
+            "   - Fase 3 — P3 Hardening Estructural y Segmentación (SLA: 30 días)\n"
+            "   - Fase 4 — P4 Higiene, Limpieza TCAM y Gobernanza (SLA: 60 días)\n"
+            "   Incluye en cada fase: objetivo, hallazgos_ids, acciones_clave, controles_compensatorios y verificacion_post_cambio.\n"
+            "7. Devuelve ÚNICAMENTE el JSON que valida exactamente contra `AnalisisRemediacionIA`."
         )
 
         return self._generate_structured(
             prompt=user_prompt,
-            schema=ReporteAuditoriaFirewall,
+            schema=AnalisisRemediacionIA,
             system_instruction=system_instruction,
-            topology=topology,
         )
 
     def _models_sequence(self) -> List[str]:
@@ -119,12 +214,10 @@ class GeminiFirewallAdvisor:
         prompt: str,
         schema: Type[TModel],
         system_instruction: Optional[str] = None,
-        topology: Optional[ContextoTopologia] = None,
     ) -> TModel:
-        """Invoca Gemini con timeout acotado y rotación automática entre modelos ante errores 503/429."""
         models_to_try = self._models_sequence()
         last_error: Optional[Exception] = None
-        cfg_kwargs = {
+        cfg_kwargs: Dict[str, Any] = {
             "temperature": 0.1,
             "response_mime_type": "application/json",
             "response_schema": schema,
@@ -134,8 +227,7 @@ class GeminiFirewallAdvisor:
             cfg_kwargs["system_instruction"] = system_instruction
         gen_config = types.GenerateContentConfig(**cfg_kwargs)
 
-        # Primera pasada rápida por toda la lista de modelos; si el primero falla, reintenta una vez al final
-        for candidate_model in [*models_to_try, self.model_name]:
+        for candidate_model in models_to_try:
             try:
                 response = self.client.models.generate_content(
                     model=candidate_model,
@@ -143,11 +235,14 @@ class GeminiFirewallAdvisor:
                     config=gen_config,
                 )
                 if response and response.text:
-                    raw_text = response.text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-                    parsed = schema.model_validate_json(raw_text)
-                    if isinstance(parsed, ReporteAuditoriaFirewall) and topology is not None:
-                        return enrich_report_zone_context(parsed, topology)  # type: ignore[return-value]
-                    return parsed
+                    raw_text = (
+                        response.text.strip()
+                        .removeprefix("```json")
+                        .removeprefix("```")
+                        .removesuffix("```")
+                        .strip()
+                    )
+                    return schema.model_validate_json(raw_text)
             except Exception as e:
                 last_error = e
                 msg = str(e)
@@ -155,41 +250,4 @@ class GeminiFirewallAdvisor:
                     time.sleep(1)
                 continue
 
-        raise RuntimeError(f"Error consultando Gemini tras reintentar con {models_to_try}: {last_error}")
-
-    def consult_exception(
-        self,
-        finding: HallazgoFirewall,
-        topology: ContextoTopologia,
-        justificacion: str,
-    ) -> DictamenExcepcionIA:
-        """
-        Consultor interactivo de excepciones operativas: evalúa la justificación del usuario
-        según el sentido de confianza entre zonas (ej. salida de zona segura LAN ➔ WAN donde se
-        requiere libertad de destino 'any') y diseña un Plan C con controles compensatorios.
-        Si Gemini no está disponible, utiliza el motor determinístico de arquitectura.
-        """
-        if not self.client:
-            return DeterministicFirewallAdvisor().consult_exception(finding, topology, justificacion)
-
-        prompt = (
-            "Eres un Arquitecto Senior de Ciberseguridad de Redes Cisco. El administrador del firewall "
-            "te plantea una necesidad operativa real sobre el siguiente hallazgo:\n\n"
-            f"- Hallazgo: {finding.id_hallazgo} ({finding.categoria_problema}) en {finding.acl_o_componente}\n"
-            f"- Regla actual: {finding.linea_o_regla_afectada}\n"
-            f"- Sentido de zonas: {finding.sentido_flujo_zonas}\n"
-            f"- Topología: {topology.model_dump_json()}\n"
-            f"- Contexto / Excepción planteada por el operador: \"{justificacion}\"\n\n"
-            "INSTRUCCIONES DE CRITERIO ARQUITECTÓNICO:\n"
-            "1. Evalúa con criterio pragmático el sentido entre zonas: si es tráfico de SALIDA de una zona más segura a una menos segura (ej. LAN ➔ WAN/Internet), reconoce explícitamente que usar destino 'any' es razonable y necesario para navegar a Internet, siempre que se acote el ORIGEN a la subred interna (anti-spoofing), se proteja la DMZ y se bloqueen puertos críticos (ej. SMB 445).\n"
-            "2. Si es un servidor público en DMZ (WAN ➔ DMZ), reconoce que el origen 'any' es necesario, pero exige destino 'host' específico y puerto acotado.\n"
-            "3. Diseña un 'plan_c_adaptado' con comandos Cisco CLI válidos que respeten la libertad operativa solicitada aplicando controles compensatorios inteligentes.\n"
-            "Devuelve ÚNICAMENTE el JSON compatible con DictamenExcepcionIA."
-        )
-        try:
-            res = self._generate_structured(prompt=prompt, schema=DictamenExcepcionIA)
-            res.fuente = "gemini"
-            return res
-        except Exception:
-            pass
-        return DeterministicFirewallAdvisor().consult_exception(finding, topology, justificacion)
+        raise RuntimeError(f"Error consultando Gemini tras probar {models_to_try}: {last_error}")
