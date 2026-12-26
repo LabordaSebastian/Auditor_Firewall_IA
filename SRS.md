@@ -478,5 +478,15 @@ cisco-ai-firewall-auditor/
   5. **Golden Benchmark (`tests/test_reliability_benchmark.py`):** Suite de regresiones cubriendo los 9 defectos detectados, baselines endurecidas IOS/ASA con 0 falsos positivos (FPR = 0 %) y verificación de Recall = 100 % en severidades críticas/altas.
 * **Impacto:** Eliminación de falsos negativos silenciosos dentro del alcance implementado, cobertura transparente ante problemas de parseo Batfish, paridad funcional IOS/ASA y protección Zero-Leak fortalecida.
 
+### ADR-014 (2026-12-26): Optimización de Rendimiento sin Cambio Funcional (`RF-16.3 · RNF-01 · RNF-05`)
+* **Estado:** Aprobado e Implementado.
+* **Contexto:** Un análisis de perfilado (`cProfile`) sobre configuraciones de ~10.000 líneas mostró trabajo redundante en las rutas calientes: ~138.000 llamadas a `re.match()` con patrones compilados en línea dentro de bucles `O(N)`, `strip_hitcnt()` ejecutado sobre cada ACE aunque su resultado solo se usara en ACLs WAN, búsquedas lineales en `topology.acls_activas` (lista) por cada ACE, doble extracción de bloques VTY, triple escaneo regex por secreto en el sanitizador y una definición duplicada (código muerto) de `_audit_management_plane`.
+* **Decisión Técnica (refactor puro, sin alterar salidas):**
+  1. **`src/deterministic_advisor.py`:** Precompilación a nivel de módulo de todas las regex de los dominios 3 y 4 (mismas expresiones y flags); helper `_lower_config_lines()` con un único `strip()` por línea; conjunto `active_acls_set` para pertenencia `O(1)`; evaluación perezosa de `strip_hitcnt()` solo para ACEs WAN no zombis; eliminación de la definición duplicada de `_audit_management_plane`.
+  2. **`src/topology_extractor.py`:** `extract_vty_security(blocks=None)` reutiliza los bloques ya extraídos en `extract_topology()` (firma retrocompatible); `detect_dialect()` evalúa en forma perezosa la búsqueda de ACLs IOS nombradas; `strip_hitcnt()` recalcula `lower()` solo cuando la línea cambia.
+  3. **`src/sanitizer.py`:** Redacción de secretos con un único `search()` por patrón y reemplazo por *slicing* del match (equivalente a `sub(count=1)`); clasificación de IP pública/privada con una sola conversión a entero por candidato (`_is_public_val` / `_is_private_val`), manteniendo `is_public_ip()` e `is_private_rfc1918()` como API pública.
+* **Verificación:** Arnés de equivalencia que reproduce todas las entradas reales capturadas de la suite (`sanitize`, `apply_lookup`, `desanitize`, `build_sanitization_view`, `extract_topology`, `strip_hitcnt`, `add_network_mappings` y `DeterministicFirewallAdvisor.analyze`) más configs de estrés IOS/ASA: salidas **idénticas byte a byte** antes/después. Regresiones nuevas en `tests/test_performance_refactor.py`.
+* **Impacto:** ~15–25 % menos tiempo en el motor determinístico y ~15–20 % en el sanitizador sobre configs de ~10k líneas, sin cambios en hallazgos, IDs, scores ni mapeos Zero-Leak.
+
 
 

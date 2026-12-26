@@ -231,7 +231,6 @@ class CiscoTopologyExtractor:
 
     def detect_dialect(self) -> str:
         """Determina si la configuración corresponde a Cisco ASA o Cisco IOS/IOS-XE."""
-        has_ios_named_acl = any(self._IOS_ACL_DECL_RE.match(l) for l in self.lines)
         for line in self.lines[:50]:
             lower = line.lower()
             if "asa version" in lower or ": saved" in lower or "nameif" in lower:
@@ -240,6 +239,8 @@ class CiscoTopologyExtractor:
                 return "Cisco IOS / IOS-XE"
         if any("security-level" in l or "nameif" in l for l in self.lines):
             return "Cisco ASA"
+        # Evaluación perezosa: solo se recorre la config buscando ACLs IOS nombradas si se llega a este punto
+        has_ios_named_acl = any(self._IOS_ACL_DECL_RE.match(l) for l in self.lines)
         if not has_ios_named_acl and any(
             self._ASA_AG_IFACE_RE.match(l) or self._ASA_NAMED_ACL_RE.match(l) for l in self.lines
         ):
@@ -399,13 +400,20 @@ class CiscoTopologyExtractor:
 
         for raw_line in config_text.splitlines():
             line = raw_line
-            if "hitcnt" in line.lower() or "match" in line.lower():
+            # `low` se recalcula solo cuando la línea cambia (evita múltiples .lower() por línea)
+            low = line.lower()
+            if "hitcnt" in low or "match" in low:
                 for pat in cls._HITCNT_PATTERNS:
                     line = pat.sub("", line)
-            if " line " in line.lower():
-                line = cls._ASA_LINE_PREFIX_RE.sub(r"\1 ", line)
+                if line != raw_line:
+                    low = line.lower()
+            if " line " in low:
+                new_line = cls._ASA_LINE_PREFIX_RE.sub(r"\1 ", line)
+                if new_line != line:
+                    line = new_line
+                    low = line.lower()
 
-            if "object-group" in line.lower() or current_svc_proto:
+            if "object-group" in low or current_svc_proto:
                 m_svc_grp = cls._SVC_GRP_TYPED_RE.match(line)
                 if m_svc_grp:
                     current_svc_proto = m_svc_grp.group(3).lower()
@@ -417,8 +425,9 @@ class CiscoTopologyExtractor:
                         line = f"{m_port_obj.group(1)}service-object {current_svc_proto} destination {m_port_obj.group(2)}"
                     elif not line.startswith((" ", "\t")):
                         current_svc_proto = None
+                low = line.lower()
 
-            if typed_svc_groups and "object-group" in line.lower():
+            if typed_svc_groups and "object-group" in low:
                 m_ace_svc = cls._ACE_SVC_GRP_RE.match(line)
                 if m_ace_svc and m_ace_svc.group(3).upper() in typed_svc_groups:
                     suffix = m_ace_svc.group(4) or ""
@@ -637,9 +646,15 @@ class CiscoTopologyExtractor:
 
         return blocks
 
-    def extract_vty_security(self) -> Tuple[Optional[str], Optional[str]]:
-        """Resumen retrocompatible de seguridad VTY derivado de todos los bloques VTY."""
-        blocks = self.extract_vty_blocks()
+    def extract_vty_security(
+        self, blocks: Optional[List[BloqueVTY]] = None
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """
+        Resumen retrocompatible de seguridad VTY derivado de todos los bloques VTY.
+        Acepta `blocks` ya extraídos para evitar una segunda pasada O(N) sobre la configuración.
+        """
+        if blocks is None:
+            blocks = self.extract_vty_blocks()
         if not blocks:
             return None, None
 
@@ -675,7 +690,7 @@ class CiscoTopologyExtractor:
         active_acls, orphan_acls = self.extract_acls_and_orphans(interfaces, dialect)
         zombies, total_hits = self.extract_zombie_rules(dialect)
         vty_blocks = self.extract_vty_blocks()
-        vty_ac, vty_ti = self.extract_vty_security()
+        vty_ac, vty_ti = self.extract_vty_security(vty_blocks)
 
         return ContextoTopologia(
             hostname=hostname,

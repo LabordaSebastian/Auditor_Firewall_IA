@@ -200,6 +200,54 @@ _EXEC_TIMEOUT_RE = re.compile(r"^exec-timeout\s+(\d+)(?:\s+(\d+))?", re.IGNORECA
 _LOGGING_HOST_RE = re.compile(r"^logging\s+(?:host\s+)?(?:\d{1,3}\.){3}\d{1,3}\b|^logging\s+host\s+\S+", re.IGNORECASE)
 _ENABLE_SECRET_5_RE = re.compile(r"^enable\s+secret\s+5\s+", re.IGNORECASE)
 
+# Regex precompiladas de los dominios 3 y 4 (antes compiladas en línea dentro de bucles O(N)).
+# Las variantes `_LC_*` se aplican sobre líneas ya normalizadas a minúsculas (sin IGNORECASE).
+_SAME_SECURITY_RE = re.compile(r"^same-security-traffic\s+permit\s+inter-interface\b", re.IGNORECASE)
+_LINE_CON_RE = re.compile(r"^line\s+con\b", re.IGNORECASE)
+_LINE_VTY_RE = re.compile(r"^line\s+vty\b", re.IGNORECASE)
+_ENABLE_PASSWORD_RE = re.compile(r"^\s*enable\s+password\b", re.IGNORECASE)
+_NO_PW_ENCRYPTION_RE = re.compile(r"^\s*no\s+service\s+password-encryption\b", re.IGNORECASE)
+_ASA_USERNAME_PW_RE = re.compile(r"^username\s+\S+\s+password\s+", re.IGNORECASE)
+_INTERFACE_RE = re.compile(r"^interface\s+(\S+)", re.IGNORECASE)
+_LC_IP_SSH_V1_RE = re.compile(r"^ip\s+ssh\s+version\s+1\b")
+_LC_IP_SSH_V2_RE = re.compile(r"^ip\s+ssh\s+version\s+2\b")
+_LC_HTTP_SERVER_RE = re.compile(r"^ip\s+http\s+server\b")
+_LC_HTTPS_SERVER_RE = re.compile(r"^ip\s+http\s+secure-server\b")
+_LC_HTTP_ACL_RE = re.compile(r"^ip\s+http\s+access-class\b")
+_LC_NO_AAA_RE = re.compile(r"^no\s+aaa\s+new-model\b")
+_LC_AAA_RE = re.compile(r"^aaa\s+new-model\b")
+_LC_ASA_SSH_V1_RE = re.compile(r"^ssh\s+version\s+1\b")
+_LC_ASA_SSH_V2_RE = re.compile(r"^ssh\s+version\s+2\b")
+_LC_AAA_AUTH_RE = re.compile(r"^aaa\s+authentication\b")
+_LC_CONSOLE_TIMEOUT_RE = re.compile(r"^console\s+timeout\s+(\d+)")
+_LC_SSH_TIMEOUT_RE = re.compile(r"^ssh\s+timeout\s+(\d+)")
+_LC_PW_ENCRYPTION_RE = re.compile(r"^service\s+password-encryption\b")
+_LC_LOGGING_ENABLE_RE = re.compile(r"^logging\s+enable\b")
+_LC_NTP_SERVER_RE = re.compile(r"^ntp\s+server\b")
+_LC_BANNER_RE = re.compile(r"^banner\s+(?:login|motd)\b")
+_LC_NO_SOURCE_ROUTE_RE = re.compile(r"^no\s+ip\s+source-route\b")
+_LC_SOURCE_ROUTE_RE = re.compile(r"^ip\s+source-route\b")
+_LC_NO_CDP_RUN_RE = re.compile(r"^no\s+cdp\s+run\b")
+_LC_NO_CDP_ENABLE_RE = re.compile(r"^no\s+cdp\s+enable\b")
+_LC_CDP_ENABLE_RE = re.compile(r"^cdp\s+enable\b")
+_LC_NO_PROXY_ARP_RE = re.compile(r"^no\s+ip\s+proxy-arp\b")
+_LC_PROXY_ARP_RE = re.compile(r"^ip\s+proxy-arp\b")
+_LC_NO_REDIRECTS_RE = re.compile(r"^no\s+ip\s+redirects\b")
+_LC_REDIRECTS_RE = re.compile(r"^ip\s+redirects\b")
+_RISKY_SERVICES = (
+    (re.compile(r"^service\s+finger\b", re.IGNORECASE), "Servicio Finger Habilitado", SeveridadEnum.MEDIA,
+     "Expone información de sesiones y usuarios activos en el dispositivo."),
+    (re.compile(r"^ip\s+bootp\s+server\b", re.IGNORECASE), "Servidor BOOTP Habilitado", SeveridadEnum.MEDIA,
+     "Amplía la superficie de ataque con un servicio heredado innecesario en borde."),
+    (re.compile(r"^service\s+pad\b", re.IGNORECASE), "Servicio PAD (X.25) Habilitado", SeveridadEnum.BAJA,
+     "Servicio legado innecesario que consume recursos y superficie de exposición."),
+)
+
+
+def _lower_config_lines(raw_lines: List[str]) -> List[str]:
+    """Líneas no vacías ni comentarios (`!`), sin espacios y en minúsculas (un único strip por línea)."""
+    return [s.lower() for s in (l.strip() for l in raw_lines) if s and not s.startswith("!")]
+
 
 def _ipv4_to_int(ip_str: str) -> Optional[int]:
     parts = ip_str.split(".")
@@ -439,6 +487,8 @@ class DeterministicFirewallAdvisor:
             wan_acls = {a for a in topology.acls_activas if "WAN" in a.upper() or "OUTSIDE" in a.upper()}
         if not wan_acls and not is_full and topology.acls_activas:
             wan_acls = {topology.acls_activas[0]}
+        # Conjunto para pertenencia O(1) dentro de la pasada sobre ACEs (antes búsqueda lineal en lista)
+        active_acls_set: Set[str] = set(topology.acls_activas)
 
         # Deduplicación de puertos y zombis
         seen_port_keys: Set[Tuple[str, int]] = set()
@@ -655,7 +705,7 @@ class DeterministicFirewallAdvisor:
                 acl_has_rules.add(std_acl)
                 if std_act == "permit" and _STD_ANY_RE.match(std_body):
                     acl_allows_any.add(std_acl)
-                    if std_acl in topology.acls_activas and std_acl not in vty_acls_set:
+                    if std_acl in active_acls_set and std_acl not in vty_acls_set:
                         key_std = (std_acl, s_l)
                         if key_std not in seen_any_any:
                             seen_any_any.add(key_std)
@@ -718,7 +768,7 @@ class DeterministicFirewallAdvisor:
             if is_std_acl:
                 if ace_action == "permit" and _STD_ANY_RE.match(ace_body):
                     acl_allows_any.add(line_acl)
-                    if line_acl in topology.acls_activas and line_acl not in vty_acls_set:
+                    if line_acl in active_acls_set and line_acl not in vty_acls_set:
                         key_std = (line_acl, s_l)
                         if key_std not in seen_any_any:
                             seen_any_any.add(key_std)
@@ -765,7 +815,7 @@ class DeterministicFirewallAdvisor:
                 acl_allows_any.add(line_acl)
 
             # 1.3 Permisividad excesiva: permit ip/tcp/udp any any (en todas las ACLs activas)
-            if _ANY_ANY_RE.match(ace_body) and line_acl in topology.acls_activas:
+            if _ANY_ANY_RE.match(ace_body) and line_acl in active_acls_set:
                 key_aa = (line_acl, s_l)
                 if key_aa not in seen_any_any:
                     seen_any_any.add(key_aa)
@@ -815,7 +865,7 @@ class DeterministicFirewallAdvisor:
 
             # 1.4 Wildcards / máscaras excesivamente amplias (<= /16) o no contiguas
             wide_hit = _detect_wide_mask_or_wildcard(ace_body, is_asa)
-            if wide_hit and line_acl in topology.acls_activas:
+            if wide_hit and line_acl in active_acls_set:
                 wc, label_wc, sev_wc = wide_hit
                 key_wc = (line_acl, s_l)
                 if key_wc not in seen_wildcard:
@@ -908,8 +958,12 @@ class DeterministicFirewallAdvisor:
 
             # 1.6 Fallback estático de puertos críticos en WAN (si Batfish no lo reportó ya ni es zombi)
             # Se evalúa siempre el puerto destino (ignorando eq en origen) y NO suprime la regla temporal vencida.
-            clean_sl = CiscoTopologyExtractor.strip_hitcnt(s_l).strip()
-            if line_acl in wan_acls and s_l not in zombie_lines and clean_sl not in zombie_lines:
+            # strip_hitcnt (costoso) solo se evalúa para ACEs de ACLs WAN que no coinciden ya con un zombi
+            if (
+                line_acl in wan_acls
+                and s_l not in zombie_lines
+                and CiscoTopologyExtractor.strip_hitcnt(s_l).strip() not in zombie_lines
+            ):
                 dst_raw_p = _extract_dst_port_eq(ace_body)
                 if dst_raw_p:
                     raw_p = dst_raw_p.lower()
@@ -1268,7 +1322,7 @@ class DeterministicFirewallAdvisor:
         if is_asa:
             for raw_l in raw_lines:
                 s_l = raw_l.strip()
-                if re.match(r"^same-security-traffic\s+permit\s+inter-interface\b", s_l, re.IGNORECASE):
+                if _SAME_SECURITY_RE.match(s_l):
                     findings.append(HallazgoFirewall(
                         id_hallazgo=next_id(),
                         acl_o_componente="Configuración Global ASA",
@@ -1310,20 +1364,9 @@ class DeterministicFirewallAdvisor:
         topology: ContextoTopologia,
         mgmt_subnet: str,
         is_asa: bool,
-    ) -> None:
-        lower_lines = [l.strip().lower() for l in raw_lines if l.strip() and not l.strip().startswith("!")]
-
-    def _audit_management_plane(
-        self,
-        findings: List[HallazgoFirewall],
-        next_id,
-        raw_lines: List[str],
-        topology: ContextoTopologia,
-        mgmt_subnet: str,
-        is_asa: bool,
         acl_allows_any: Optional[Set[str]] = None,
     ) -> None:
-        lower_lines = [l.strip().lower() for l in raw_lines if l.strip() and not l.strip().startswith("!")]
+        lower_lines = _lower_config_lines(raw_lines)
         allow_any_set = acl_allows_any or set()
 
         # 3.1 IOS VTY (evaluación individual por cada bloque `line vty`)
@@ -1421,8 +1464,8 @@ class DeterministicFirewallAdvisor:
                 if not raw_l[0].isspace():
                     if in_con_line and not has_valid_con_timeout:
                         bad_lines.append(in_con_line)
-                    if re.match(r"^line\s+con\b", s_l, re.IGNORECASE) or (
-                        not topology.vty_bloques and re.match(r"^line\s+vty\b", s_l, re.IGNORECASE)
+                    if _LINE_CON_RE.match(s_l) or (
+                        not topology.vty_bloques and _LINE_VTY_RE.match(s_l)
                     ):
                         in_con_line = s_l
                         has_valid_con_timeout = False
@@ -1472,8 +1515,8 @@ class DeterministicFirewallAdvisor:
                 ))
 
             # SSH version 1 o ausencia de SSHv2
-            has_ssh_v1 = any(re.match(r"^ip\s+ssh\s+version\s+1\b", l) for l in lower_lines)
-            has_ssh_v2 = any(re.match(r"^ip\s+ssh\s+version\s+2\b", l) for l in lower_lines)
+            has_ssh_v1 = any(_LC_IP_SSH_V1_RE.match(l) for l in lower_lines)
+            has_ssh_v2 = any(_LC_IP_SSH_V2_RE.match(l) for l in lower_lines)
             if has_ssh_v1 or not has_ssh_v2:
                 findings.append(HallazgoFirewall(
                     id_hallazgo=next_id(),
@@ -1509,9 +1552,9 @@ class DeterministicFirewallAdvisor:
                 ))
 
             # HTTP server sin cifrar / HTTPS sin ACL
-            has_http = any(re.match(r"^ip\s+http\s+server\b", l) for l in lower_lines)
-            has_https = any(re.match(r"^ip\s+http\s+secure-server\b", l) for l in lower_lines)
-            has_http_acl = any(re.match(r"^ip\s+http\s+access-class\b", l) for l in lower_lines)
+            has_http = any(_LC_HTTP_SERVER_RE.match(l) for l in lower_lines)
+            has_https = any(_LC_HTTPS_SERVER_RE.match(l) for l in lower_lines)
+            has_http_acl = any(_LC_HTTP_ACL_RE.match(l) for l in lower_lines)
             if has_http:
                 findings.append(HallazgoFirewall(
                     id_hallazgo=next_id(),
@@ -1572,8 +1615,8 @@ class DeterministicFirewallAdvisor:
                 ))
 
             # AAA new-model
-            has_no_aaa = any(re.match(r"^no\s+aaa\s+new-model\b", l) for l in lower_lines)
-            has_aaa = any(re.match(r"^aaa\s+new-model\b", l) for l in lower_lines)
+            has_no_aaa = any(_LC_NO_AAA_RE.match(l) for l in lower_lines)
+            has_aaa = any(_LC_AAA_RE.match(l) for l in lower_lines)
             if has_no_aaa or not has_aaa:
                 findings.append(HallazgoFirewall(
                     id_hallazgo=next_id(),
@@ -1676,8 +1719,8 @@ class DeterministicFirewallAdvisor:
                     ),
                 ))
 
-            has_asa_ssh_v1 = any(re.match(r"^ssh\s+version\s+1\b", l) for l in lower_lines)
-            has_asa_ssh_v2 = any(re.match(r"^ssh\s+version\s+2\b", l) for l in lower_lines)
+            has_asa_ssh_v1 = any(_LC_ASA_SSH_V1_RE.match(l) for l in lower_lines)
+            has_asa_ssh_v2 = any(_LC_ASA_SSH_V2_RE.match(l) for l in lower_lines)
             if has_asa_ssh_v1:
                 findings.append(HallazgoFirewall(
                     id_hallazgo=next_id(),
@@ -1708,12 +1751,12 @@ class DeterministicFirewallAdvisor:
 
             # Consolidar postura de administración ASA (AAA / timeouts / SSHv2) en hallazgo claro
             asa_mgmt_gaps: List[str] = []
-            if not any(re.match(r"^aaa\s+authentication\b", l) for l in lower_lines):
+            if not any(_LC_AAA_AUTH_RE.match(l) for l in lower_lines):
                 asa_mgmt_gaps.append("sin AAA (aaa authentication)")
             if has_asa_ssh_mgmt and not has_asa_ssh_v1 and not has_asa_ssh_v2:
                 asa_mgmt_gaps.append("SSHv2 no forzado (ssh version 2)")
-            con_to_m = next((re.match(r"^console\s+timeout\s+(\d+)", l) for l in lower_lines if l.startswith("console timeout")), None)
-            ssh_to_m = next((re.match(r"^ssh\s+timeout\s+(\d+)", l) for l in lower_lines if l.startswith("ssh timeout")), None)
+            con_to_m = next((_LC_CONSOLE_TIMEOUT_RE.match(l) for l in lower_lines if l.startswith("console timeout")), None)
+            ssh_to_m = next((_LC_SSH_TIMEOUT_RE.match(l) for l in lower_lines if l.startswith("ssh timeout")), None)
             if (not con_to_m or int(con_to_m.group(1)) == 0) or (has_asa_ssh_mgmt and (not ssh_to_m or int(ssh_to_m.group(1)) == 0)):
                 asa_mgmt_gaps.append("timeouts de sesión ausentes o en 0 (console/ssh timeout)")
             if asa_mgmt_gaps:
@@ -1760,13 +1803,13 @@ class DeterministicFirewallAdvisor:
         mgmt_subnet: str,
         is_asa: bool,
     ) -> None:
-        lower_lines = [l.strip().lower() for l in raw_lines if l.strip() and not l.strip().startswith("!")]
+        lower_lines = _lower_config_lines(raw_lines)
 
         # 4.1 Credenciales débiles (IOS + ASA)
         if not is_asa:
-            enable_pw = next((l.strip() for l in raw_lines if re.match(r"^\s*enable\s+password\b", l, re.IGNORECASE)), None)
-            no_pw_enc = next((l.strip() for l in raw_lines if re.match(r"^\s*no\s+service\s+password-encryption\b", l, re.IGNORECASE)), None)
-            has_pw_enc = any(re.match(r"^service\s+password-encryption\b", l) for l in lower_lines)
+            enable_pw = next((l.strip() for l in raw_lines if _ENABLE_PASSWORD_RE.match(l)), None)
+            no_pw_enc = next((l.strip() for l in raw_lines if _NO_PW_ENCRYPTION_RE.match(l)), None)
+            has_pw_enc = any(_LC_PW_ENCRYPTION_RE.match(l) for l in lower_lines)
             missing_pw_enc = not has_pw_enc and not no_pw_enc
             if enable_pw or no_pw_enc or missing_pw_enc:
                 cred_lines = [ln for ln in (enable_pw, no_pw_enc) if ln]
@@ -1879,7 +1922,7 @@ class DeterministicFirewallAdvisor:
                 s_low = s_l.lower()
                 if (s_low.startswith("enable password ") or s_low.startswith("passwd ")) and "pbkdf2" not in s_low:
                     asa_weak_creds.append(s_l)
-                elif re.match(r"^username\s+\S+\s+password\s+", s_l, re.IGNORECASE) and "pbkdf2" not in s_low:
+                elif _ASA_USERNAME_PW_RE.match(s_l) and "pbkdf2" not in s_low:
                     asa_weak_creds.append(s_l)
             if asa_weak_creds:
                 findings.append(HallazgoFirewall(
@@ -1998,7 +2041,7 @@ class DeterministicFirewallAdvisor:
 
         # 4.3 Syslog remoto faltante / ASA logging host sin logging enable
         has_syslog = any(_LOGGING_HOST_RE.match(l) for l in lower_lines)
-        if is_asa and has_syslog and not any(re.match(r"^logging\s+enable\b", l) for l in lower_lines):
+        if is_asa and has_syslog and not any(_LC_LOGGING_ENABLE_RE.match(l) for l in lower_lines):
             findings.append(HallazgoFirewall(
                 id_hallazgo=next_id(),
                 acl_o_componente="Monitoreo Global ASA (Syslog)",
@@ -2059,7 +2102,7 @@ class DeterministicFirewallAdvisor:
             ))
 
         # 4.4 NTP faltante
-        has_ntp = any(re.match(r"^ntp\s+server\b", l) for l in lower_lines)
+        has_ntp = any(_LC_NTP_SERVER_RE.match(l) for l in lower_lines)
         if not has_ntp:
             findings.append(HallazgoFirewall(
                 id_hallazgo=next_id(),
@@ -2091,7 +2134,7 @@ class DeterministicFirewallAdvisor:
             ))
 
         # 4.5 Banner legal faltante
-        has_banner = any(re.match(r"^banner\s+(?:login|motd)\b", l) for l in lower_lines)
+        has_banner = any(_LC_BANNER_RE.match(l) for l in lower_lines)
         if not has_banner:
             findings.append(HallazgoFirewall(
                 id_hallazgo=next_id(),
@@ -2123,8 +2166,8 @@ class DeterministicFirewallAdvisor:
             ))
 
         # 4.6 Servicios globales peligrosos (incluyendo default implícito `ip source-route` en IOS)
-        has_no_source_route = any(re.match(r"^no\s+ip\s+source-route\b", l) for l in lower_lines)
-        has_source_route = any(re.match(r"^ip\s+source-route\b", l) for l in lower_lines)
+        has_no_source_route = any(_LC_NO_SOURCE_ROUTE_RE.match(l) for l in lower_lines)
+        has_source_route = any(_LC_SOURCE_ROUTE_RE.match(l) for l in lower_lines)
         if not is_asa and (has_source_route or not has_no_source_route):
             findings.append(HallazgoFirewall(
                 id_hallazgo=next_id(),
@@ -2155,16 +2198,8 @@ class DeterministicFirewallAdvisor:
                 accion_recomendada_consola="En la consola de servicios globales del equipo, deshabilitar 'ip source-route'.",
             ))
 
-        risky_services = (
-            (r"^service\s+finger\b", "Servicio Finger Habilitado", SeveridadEnum.MEDIA,
-             "Expone información de sesiones y usuarios activos en el dispositivo."),
-            (r"^ip\s+bootp\s+server\b", "Servidor BOOTP Habilitado", SeveridadEnum.MEDIA,
-             "Amplía la superficie de ataque con un servicio heredado innecesario en borde."),
-            (r"^service\s+pad\b", "Servicio PAD (X.25) Habilitado", SeveridadEnum.BAJA,
-             "Servicio legado innecesario que consume recursos y superficie de exposición."),
-        )
-        for pat, title, sev_s, desc_s in risky_services:
-            match_l = next((l.strip() for l in raw_lines if re.match(pat, l.strip(), re.IGNORECASE)), None)
+        for pat, title, sev_s, desc_s in _RISKY_SERVICES:
+            match_l = next((s for s in (l.strip() for l in raw_lines) if pat.match(s)), None)
             if match_l:
                 findings.append(HallazgoFirewall(
                     id_hallazgo=next_id(),
@@ -2198,7 +2233,7 @@ class DeterministicFirewallAdvisor:
         # 4.7 Defaults implícitos en interfaces WAN (CDP, proxy-arp e ip redirects)
         wan_if_names = {z["interfaz"] for z in zones if z["zona"] == "WAN"}
         if wan_if_names and not is_asa:
-            global_no_cdp = any(re.match(r"^no\s+cdp\s+run\b", l) for l in lower_lines)
+            global_no_cdp = any(_LC_NO_CDP_RUN_RE.match(l) for l in lower_lines)
             if_state: Dict[str, Dict[str, bool]] = {
                 name: {
                     "cdp_off": global_no_cdp,
@@ -2216,24 +2251,24 @@ class DeterministicFirewallAdvisor:
                         curr_if = None
                     continue
                 if not raw_l[0].isspace():
-                    m_i = re.match(r"^interface\s+(\S+)", s_l, re.IGNORECASE)
+                    m_i = _INTERFACE_RE.match(s_l)
                     curr_if = m_i.group(1) if (m_i and m_i.group(1) in wan_if_names) else None
                     continue
                 if not curr_if:
                     continue
                 low = s_l.lower()
-                if re.match(r"^no\s+cdp\s+enable\b", low):
+                if _LC_NO_CDP_ENABLE_RE.match(low):
                     if_state[curr_if]["cdp_off"] = True
-                elif re.match(r"^cdp\s+enable\b", low):
+                elif _LC_CDP_ENABLE_RE.match(low):
                     if_state[curr_if]["cdp_off"] = False
                     if_state[curr_if]["cdp_explicit_on"] = True
-                elif re.match(r"^no\s+ip\s+proxy-arp\b", low):
+                elif _LC_NO_PROXY_ARP_RE.match(low):
                     if_state[curr_if]["proxy_arp_off"] = True
-                elif re.match(r"^ip\s+proxy-arp\b", low):
+                elif _LC_PROXY_ARP_RE.match(low):
                     if_state[curr_if]["proxy_arp_off"] = False
-                elif re.match(r"^no\s+ip\s+redirects\b", low):
+                elif _LC_NO_REDIRECTS_RE.match(low):
                     if_state[curr_if]["redirects_off"] = True
-                elif re.match(r"^ip\s+redirects\b", low):
+                elif _LC_REDIRECTS_RE.match(low):
                     if_state[curr_if]["redirects_off"] = False
 
             for if_name in sorted(if_state.keys()):

@@ -110,12 +110,9 @@ class ConfigSanitizer:
             return True
         return False
 
-    @classmethod
-    def is_private_rfc1918(cls, ip_str: str) -> bool:
-        """True si es IPv4 privada RFC 1918 (10/8, 172.16/12, 192.168/16) y no máscara/wildcard."""
-        val = cls._ip_to_int(ip_str)
-        if val is None or cls._is_mask_or_wildcard(val):
-            return False
+    @staticmethod
+    def _is_private_val(val: int) -> bool:
+        """Rango RFC 1918 sobre un entero ya validado (sin chequeo de máscara/wildcard)."""
         return (
             (0x0A000000 <= val <= 0x0AFFFFFF)
             or (0xAC100000 <= val <= 0xAC1FFFFF)
@@ -123,11 +120,24 @@ class ConfigSanitizer:
         )
 
     @classmethod
+    def is_private_rfc1918(cls, ip_str: str) -> bool:
+        """True si es IPv4 privada RFC 1918 (10/8, 172.16/12, 192.168/16) y no máscara/wildcard."""
+        val = cls._ip_to_int(ip_str)
+        if val is None or cls._is_mask_or_wildcard(val):
+            return False
+        return cls._is_private_val(val)
+
+    @classmethod
     def is_public_ip(cls, ip_str: str) -> bool:
         """True si es IPv4 global/pública (excluye máscaras, RFC 1918, RFC 6598 y rangos reservados/sintéticos)."""
         val = cls._ip_to_int(ip_str)
         if val is None or cls._is_mask_or_wildcard(val):
             return False
+        return cls._is_public_val(val)
+
+    @staticmethod
+    def _is_public_val(val: int) -> bool:
+        """Clasificación pública sobre un entero ya validado (sin chequeo de máscara/wildcard)."""
         if (
             val <= 0x00FFFFFF  # 0.0.0.0/8
             or (0x0A000000 <= val <= 0x0AFFFFFF)  # 10.0.0.0/8 (RFC 1918)
@@ -270,9 +280,12 @@ class ConfigSanitizer:
         in_line_block = False
         in_aaa_server_block = False
 
-        def _redact_match(line_text: str, pat: re.Pattern, sec_type: str) -> str:
+        def _redact_match(
+            line_text: str, pat: re.Pattern, sec_type: str, match: Optional[re.Match] = None
+        ) -> str:
             nonlocal secret_counter
-            match = pat.search(line_text)
+            if match is None:
+                match = pat.search(line_text)
             if not match:
                 return line_text
             prefix, secret_val = match.group(1), match.group(2)
@@ -288,7 +301,8 @@ class ConfigSanitizer:
             redacted_token = f"<REDACTED_{effective_type}_{secret_counter}>"
             secret_counter += 1
             secret_mappings[redacted_token] = secret_val
-            return pat.sub(lambda _m, p=prefix, t=redacted_token: f"{p}{t}", line_text, count=1)
+            # Reemplazo directo por slicing del match ya obtenido (equivale a pat.sub(count=1) sin re-escanear)
+            return f"{line_text[:match.start()]}{prefix}{redacted_token}{line_text[match.end():]}"
 
         def _replace_ip(match: re.Match) -> str:
             ip_candidate = match.group(0)
@@ -296,12 +310,16 @@ class ConfigSanitizer:
                 return reverse_ip_map[ip_candidate]
             if ip_candidate in reverse_priv_map:
                 return reverse_priv_map[ip_candidate]
-            if self.is_public_ip(ip_candidate):
+            # Conversión y clasificación de máscara una sola vez por candidato
+            val = self._ip_to_int(ip_candidate)
+            if val is None or self._is_mask_or_wildcard(val):
+                return ip_candidate
+            if self._is_public_val(val):
                 synth_ip = self._next_synthetic_public_ip()
                 reverse_ip_map[ip_candidate] = synth_ip
                 ip_mappings[synth_ip] = ip_candidate
                 return synth_ip
-            if sanitize_private and self.is_private_rfc1918(ip_candidate):
+            if sanitize_private and self._is_private_val(val):
                 return self._map_private_ip(
                     ip_candidate,
                     private_ip_mappings,
@@ -332,8 +350,9 @@ class ConfigSanitizer:
                 elif in_aaa_server_block and "key" in lower:
                     current_line = _redact_match(current_line, self._AAA_SERVER_KEY_RE, "AAA_SERVER_KEY")
                 for pattern, sec_type in self.SECRET_PATTERNS:
-                    if pattern.search(current_line):
-                        current_line = _redact_match(current_line, pattern, sec_type)
+                    m_secret = pattern.search(current_line)
+                    if m_secret:
+                        current_line = _redact_match(current_line, pattern, sec_type, m_secret)
 
             # 2. Enmascaramiento de IPs en una sola pasada O(longitud_línea)
             if "." in current_line:
